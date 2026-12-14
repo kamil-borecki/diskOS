@@ -11,6 +11,9 @@
 #include "ipc.h"
 #include "playback.h"   /* playback_display_state: the Cast view */
 #include "cast_ui.h"
+#include "ui_dialog.h"
+#include "stars.h"
+#include "ratings.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +34,14 @@ static char g_path[TRACK_PATH_MAX];
 static int  g_fav, g_have, g_pos_id;
 static lv_obj_t *g_fav_lbl;
 static lv_obj_t *dim_row;   /* the Favourite row currently dimmed while casting (cleared when the panel is rebuilt) */
+/* Rating row: g_rating is ratings_get(g_path), re-read only when the path changes (npmenu_set runs on every playback update) */
+static char g_rating_path[TRACK_PATH_MAX];
+static int  g_rating, g_cue, g_sacd;
+static lv_obj_t *g_rating_row, *g_rating_stars;
+static lv_obj_t *g_rate_dlg;   /* the star picker's scrim (on lv_layer_top), NULL when closed */
+static void rate_close(void);
+static void rating_refresh(void);
+static const char *rating_refusal(void);
 
 static void fav_refresh(void){   /* every playback update: the text only when it changed */
     ui_label_set_changed(g_fav_lbl, tr(g_fav ? "Remove from Favourites" : "Add to Favourites"));
@@ -38,6 +49,16 @@ static void fav_refresh(void){   /* every playback update: the text only when it
     lv_obj_t *row = g_fav_lbl ? lv_obj_get_parent(g_fav_lbl) : NULL; int cast = playback_source() != PB_SRC_LOCAL;
     if(cast && row && dim_row != row){ lv_obj_set_style_opa(row, LV_OPA_50, 0); dim_row = row; }
     else if(!cast && dim_row){ if(dim_row == row) lv_obj_set_style_opa(row, LV_OPA_COVER, 0); dim_row = NULL; }
+}
+static const char *rating_refusal(void){   /* why a rating cannot be set now, or NULL */
+    if(!g_have || !g_path[0]) return "No song to rate";
+    if(ui_receiver_active()) return "Return to Local first";
+    if(g_cue || g_sacd) return "Rating is not available for CUE and ISO tracks";
+    return NULL;
+}
+static void rating_refresh(void){
+    if(g_rating_stars) stars_set(g_rating_stars, g_rating);
+    if(g_rating_row) lv_obj_set_style_opa(g_rating_row, rating_refusal() ? LV_OPA_50 : LV_OPA_COVER, 0);   /* dimmed like Favourites; the tap says why */
 }
 void npmenu_set(const track_state_t *st, int playing, const void *thumb_src){
     (void)playing; (void)thumb_src;
@@ -48,6 +69,16 @@ void npmenu_set(const track_state_t *st, int playing, const void *thumb_src){
     g_pos_id = g_have ? st->pos_id : 0;
     g_fav = g_have ? st->is_favorite : 0;
     fav_refresh();
+    g_cue = g_have && st->is_cue_valid && st->is_cue;
+    g_sacd = g_have && st->is_sacd;
+    if(strcmp(g_rating_path, g_path) != 0){   /* a different track: read its rating once, and drop a picker that was for the old one */
+        snprintf(g_rating_path, sizeof g_rating_path, "%s", g_path);
+        int r = g_path[0] ? ratings_get(g_path) : 0;
+        g_rating = r > 0 ? r : 0;
+        rate_close();
+    }
+    rating_refresh();
+    if(rating_refusal()) rate_close();
 }
 
 /* first artist token (so "A, B" -> "A" matches the split Artists browse) */
@@ -146,12 +177,82 @@ static void ctx_fav_cb(lv_event_t *e){
     fav_refresh();
     ui_toast(g_fav ? "Added to Favourites" : "Removed from Favourites");   /* match Now Playing */
 }
+
+/* ---- star picker ---------------------------------------------------------- */
+static void rate_deleted_cb(lv_event_t *e){ (void)e; g_rate_dlg = NULL; }   /* however it went away */
+static void rate_close(void){
+    lv_obj_t *d = g_rate_dlg;
+    g_rate_dlg = NULL;
+    if(d) lv_obj_del(d);
+}
+static void rate_cancel_cb(lv_event_t *e){ if(lv_event_get_code(e)==LV_EVENT_CLICKED) rate_close(); }
+static void rate_star_cb(lv_event_t *e){
+    if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
+    int n = (int)(intptr_t)lv_event_get_user_data(e);
+    int want = n == g_rating ? 0 : n;
+    char path[TRACK_PATH_MAX]; snprintf(path, sizeof path, "%s", g_path);
+    rate_close();
+    if(!path[0] || rating_refusal()){ ui_toast(rating_refusal() ? rating_refusal() : "No song to rate"); return; }
+    if(!ratings_set(path, want)){ ui_toast("Couldn't save the rating"); return; }
+    g_rating = want;
+    rating_refresh();
+    if(want == 0) ui_toast("Rating cleared");
+    else if(want == 1) ui_toast("Rated 1 star");
+    else { char m[40]; snprintf(m, sizeof m, tr("Rated %d stars"), want); ui_toast(m); }
+}
+static void rate_open(void){
+    rate_close();
+    ui_dialog_cfg_t cfg = {.width = 300, .margin = 4, .scrim = 1, .actions = 1, .fit_width = 0};
+    ui_dialog_t d = ui_dialog_create(lv_layer_top(), &cfg);
+    g_rate_dlg = d.scrim;
+    lv_obj_add_event_cb(g_rate_dlg, rate_deleted_cb, LV_EVENT_DELETE, NULL);
+    ui_on(g_rate_dlg, rate_cancel_cb, LV_EVENT_CLICKED, NULL, "npmenus.rate_scrim", UI_CORE);   /* a tap outside the panel */
+    lv_obj_t *t = ui_dialog_label(&d, tr("Rate this song"));
+    lv_obj_set_style_text_font(t, TF(UI_20), 0);
+    lv_obj_set_style_text_color(t, TC(TEXT_PRIMARY), 0);
+    lv_obj_t *row = lv_obj_create(d.content);
+    lv_obj_remove_style_all(row);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(row, LV_PCT(100), 48);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(row, 4, 0);
+    for(int i = 0; i < 5; i++){
+        lv_obj_t *b = lv_button_create(row);
+        lv_obj_remove_style_all(b);
+        lv_obj_set_size(b, 48, 48);
+        lv_obj_remove_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_style_radius(b, 12, 0);
+        lv_obj_set_style_bg_color(b, TC(SURFACE), 0);
+        lv_obj_set_style_bg_opa(b, LV_OPA_70, 0);
+        lv_obj_set_style_bg_color(b, TC(SURFACE_PRESSED), LV_STATE_PRESSED);
+        ui_on(b, rate_star_cb, LV_EVENT_CLICKED, (void *)(intptr_t)(i + 1), "npmenus.rate", UI_CORE);
+        lv_obj_t *s = stars_create(b, 32, 1);
+        lv_obj_center(s);
+        stars_set(s, i < g_rating ? 1 : 0);
+    }
+    ui_dialog_button(&d, tr("Cancel"), THEME_CLR_TEXT_SECONDARY, rate_cancel_cb, "npmenus.rate_cancel");
+    ui_dialog_finalize(&d);
+}
+static void ctx_rating_cb(lv_event_t *e){
+    if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
+    const char *why = rating_refusal();
+    if(why){ ui_toast(why); return; }
+    rate_open();
+}
+static void rating_row_deleted_cb(lv_event_t *e){ (void)e; g_rating_row = g_rating_stars = NULL; }
 void npmenu_create(lv_obj_t *root){
     panel_header(root, "Options");
     lv_obj_t *list = panel_list(root);
     lv_obj_t *favrow = menu_row(list, "Add to Favourites", ctx_fav_cb, NULL);
     g_fav_lbl = lv_obj_get_child(favrow, 0); dim_row = NULL;
     fav_refresh();
+    rate_close();   /* a rebuilt panel starts without a picker from the old one */
+    g_rating_row = menu_row(list, "Rating", ctx_rating_cb, NULL);
+    lv_obj_add_event_cb(g_rating_row, rating_row_deleted_cb, LV_EVENT_DELETE, NULL);
+    g_rating_stars = stars_create(g_rating_row, 16, 5);
+    lv_obj_align(g_rating_stars, LV_ALIGN_RIGHT_MID, -16, 0);
+    rating_refresh();
     menu_row(list, "Add to Playlist", ctx_addpl_cb,  NULL);
     menu_row(list, "Song Info",       ctx_info_cb,   NULL);
     menu_row(list, "Go to Album",     ctx_album_cb,  NULL);
@@ -226,7 +327,7 @@ static void dup_close(void){ if(g_dup_dlg){ lv_obj_del(g_dup_dlg); g_dup_dlg=NUL
 /* Public: dismiss transient popups on any screen navigation, so the duplicate-add
  * confirm dialog (on lv_layer_top, no scrim) can't float onto a later screen and act
  * on a stale g_dup_pid/g_pick_path. Called from the screen-manager transition. */
-void npmenu_close_transients(void){ dup_close(); }
+void npmenu_close_transients(void){ dup_close(); rate_close(); }
 static void dup_add_cb(lv_event_t *e){
     if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
     /* "Add anyway" on a KNOWN duplicate: the song is in the playlist either way, so
