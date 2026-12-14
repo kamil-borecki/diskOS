@@ -4,6 +4,12 @@
 #include "enginedb.h"
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
 
 /* Decode one code point at *s. Invalid or truncated sequences (including overlongs, surrogates and
  * values above U+10FFFF) yield 0x110000 + the first byte and consume one byte, so they never equal
@@ -129,4 +135,104 @@ int ed_rating_set(sqlite3 *disc, const char *path, int stars, int64_t now){
     if(rc != SQLITE_DONE) fprintf(stderr, "enginedb: rating_set step: %s\n", sqlite3_errmsg(disc));
     sqlite3_finalize(st);
     return rc == SQLITE_DONE;
+}
+
+/* ---- one-time backup ---- */
+#define ED_DB_DIR      "Engine Library/Database2"
+#define ED_BAK_CHUNK   (1 << 20)
+#define ED_BAK_MARGIN  (16LL << 20)
+
+#ifdef ED_TEST
+int64_t ed_test_free_bytes = -1;
+int ed_test_abort_after_chunks = -1;
+#endif
+
+static int64_t free_bytes(const char *root){
+#ifdef ED_TEST
+    if(ed_test_free_bytes >= 0) return ed_test_free_bytes;
+#endif
+    struct statvfs v;
+    if(statvfs(root, &v) != 0){ fprintf(stderr, "enginedb: backup: statvfs %s: %s\n", root, strerror(errno)); return -1; }
+    return (int64_t)v.f_bavail * (int64_t)v.f_frsize;
+}
+
+static void fsync_dir(const char *dir){
+    int fd = open(dir, O_RDONLY | O_DIRECTORY);
+    if(fd < 0){ fprintf(stderr, "enginedb: backup: open dir %s: %s\n", dir, strerror(errno)); return; }
+    if(fsync(fd) != 0) fprintf(stderr, "enginedb: backup: fsync dir %s: %s\n", dir, strerror(errno));
+    close(fd);
+}
+
+static ed_result bak_fail(const char *what, const char *part){
+    fprintf(stderr, "enginedb: backup failed: %s: %s\n", what, strerror(errno));
+    if(part) unlink(part);
+    return ED_BACKUP_FAILED;
+}
+
+ed_result ed_backup_ensure(const char *card_root, const char *uuid, ed_abort_fn abort_fn, void *ctx){
+    if(!card_root || !uuid || !*uuid || strchr(uuid, '/')){
+        fprintf(stderr, "enginedb: backup refused: %s\n", !card_root ? "no card root" : "bad uuid");
+        return ED_ERROR;
+    }
+    char dbp[ED_PATH_MAX], dir[ED_PATH_MAX], bak[ED_PATH_MAX], part[ED_PATH_MAX];
+    if(snprintf(dbp, sizeof dbp, "%s/" ED_DB_DIR "/m.db", card_root) >= (int)sizeof dbp ||
+       snprintf(dir, sizeof dir, "%s/" ED_DB_DIR "/diskOS", card_root) >= (int)sizeof dir ||
+       snprintf(bak, sizeof bak, "%s/m.db.%s.bak", dir, uuid) >= (int)sizeof bak ||
+       snprintf(part, sizeof part, "%s.part", bak) >= (int)sizeof part){
+        fprintf(stderr, "enginedb: backup refused: path too long\n");
+        return ED_ERROR;
+    }
+    struct stat st;
+    if(stat(bak, &st) == 0) return ED_OK;
+    int src = open(dbp, O_RDONLY);
+    if(src < 0){
+        if(errno == ENOENT){ fprintf(stderr, "enginedb: backup: no Engine library at %s\n", dbp); return ED_NO_LIBRARY; }
+        return bak_fail("open m.db", NULL);
+    }
+    if(fstat(src, &st) != 0){ ed_result r = bak_fail("stat m.db", NULL); close(src); return r; }
+    int64_t fb = free_bytes(card_root);
+    if(fb < 0){ close(src); return ED_BACKUP_FAILED; }
+    if(fb < (int64_t)st.st_size + ED_BAK_MARGIN){
+        fprintf(stderr, "enginedb: backup refused: not enough free space (%lld free, need %lld)\n",
+                (long long)fb, (long long)st.st_size + ED_BAK_MARGIN);
+        close(src); return ED_NO_SPACE;
+    }
+    if(mkdir(dir, 0777) != 0 && errno != EEXIST){ ed_result r = bak_fail("mkdir diskOS", NULL); close(src); return r; }
+    int dst = open(part, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if(dst < 0){ ed_result r = bak_fail("create .part", NULL); close(src); return r; }
+    char *buf = malloc(ED_BAK_CHUNK);
+    if(!buf){ errno = ENOMEM; ed_result r = bak_fail("alloc buffer", part); close(dst); close(src); return r; }
+
+    ed_result res = ED_OK;
+    int chunks = 0;
+    for(;;){
+        int stop = abort_fn && abort_fn(ctx);
+#ifdef ED_TEST
+        if(ed_test_abort_after_chunks >= 0 && chunks >= ed_test_abort_after_chunks) stop = 1;
+#endif
+        if(stop){
+            fprintf(stderr, "enginedb: backup aborted after %d chunk(s), partial copy removed\n", chunks);
+            unlink(part); res = ED_ABORTED; break;
+        }
+        ssize_t n = read(src, buf, ED_BAK_CHUNK);
+        if(n < 0 && errno == EINTR) continue;
+        if(n < 0){ res = bak_fail("read m.db", part); break; }
+        if(n == 0) break;
+        for(ssize_t off = 0; off < n; ){
+            ssize_t w = write(dst, buf + off, (size_t)(n - off));
+            if(w < 0 && errno == EINTR) continue;
+            if(w <= 0){ if(w == 0) errno = EIO; res = bak_fail("write .part", part); break; }
+            off += w;
+        }
+        if(res != ED_OK) break;
+        chunks++;
+    }
+    free(buf);
+    if(res == ED_OK && fsync(dst) != 0) res = bak_fail("fsync .part", part);
+    if(close(dst) != 0 && res == ED_OK) res = bak_fail("close .part", part);
+    close(src);
+    if(res != ED_OK) return res;
+    if(rename(part, bak) != 0) return bak_fail("rename .part", part);
+    fsync_dir(dir);
+    return ED_OK;
 }

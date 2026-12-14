@@ -21,7 +21,7 @@ sqlite3_host.o: ../sqlite3.c ../sqlite3.h
 	$(CC) -O1 -w $(SQLITE_DEFS) -c ../sqlite3.c -o $@
 
 enginedb_test: ../enginedb.c ../enginedb.h enginedb_test.c sqlite3_host.o
-	$(CC) $(CFLAGS) -I.. ../enginedb.c enginedb_test.c sqlite3_host.o -lpthread -ldl -lm -o $@
+	$(CC) $(CFLAGS) -DED_TEST -I.. ../enginedb.c enginedb_test.c sqlite3_host.o -lpthread -ldl -lm -o $@
 
 .PHONY: run clean
 run: config_test playstate_test enginedb_test

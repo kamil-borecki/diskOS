@@ -8,6 +8,11 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <time.h>
+#include <dirent.h>
 #include "enginedb.h"
 #include "sqlite3.h"
 
@@ -174,6 +179,95 @@ static void c_disc_ddl_idempotent(void){
     sqlite3_close(d); CASE_DONE();
 }
 
+/* ---- backup ---- */
+#define CARD_BASE "/tmp/diskos_edtest"
+static char g_card[256];
+static void card_new(const char *name){
+    char cmd[600];
+    snprintf(g_card, sizeof g_card, CARD_BASE "/%s", name);
+    snprintf(cmd, sizeof cmd, "rm -rf '%s' && mkdir -p '%s/Engine Library/Database2'", g_card, g_card);
+    CHECK(system(cmd) == 0, "card dir");
+}
+static void mkp(char *out, size_t cap, const char *tail){ snprintf(out, cap, "%s/Engine Library/Database2%s%s", g_card, tail[0] ? "/" : "", tail); }
+static unsigned char *write_db(size_t n){
+    char p[600]; mkp(p, sizeof p, "m.db");
+    unsigned char *buf = malloc(n); CHECK(buf, "malloc");
+    srand(1234); for(size_t i = 0; i < n; i++) buf[i] = (unsigned char)rand();
+    FILE *f = fopen(p, "wb"); CHECK(f, "create m.db");
+    CHECK(fwrite(buf, 1, n, f) == n, "write m.db"); fclose(f);
+    return buf;
+}
+static int file_eq(const char *path, const unsigned char *want, size_t n){
+    FILE *f = fopen(path, "rb"); if(!f) return 0;
+    unsigned char *got = malloc(n + 1); size_t r = fread(got, 1, n + 1, f); fclose(f);
+    int ok = r == n && memcmp(got, want, n) == 0; free(got); return ok;
+}
+static int exists(const char *p){ struct stat s; return stat(p, &s) == 0; }
+static int dir_entries(const char *p){
+    DIR *d = opendir(p); if(!d) return -1;
+    int n = 0; struct dirent *e; while((e = readdir(d))) if(strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) n++;
+    closedir(d); return n;
+}
+
+static void c_backup_copies_exact_bytes(void){
+    card_new("copies"); size_t n = 3u << 20; unsigned char *b = write_db(n);
+    CHECK(ed_backup_ensure(g_card, "u1", NULL, NULL) == ED_OK, "ok");
+    char bak[600], part[600]; mkp(bak, sizeof bak, "diskOS/m.db.u1.bak"); mkp(part, sizeof part, "diskOS/m.db.u1.bak.part");
+    CHECK(file_eq(bak, b, n), "bak identical");
+    CHECK(!exists(part), "no part");
+    char db[600]; mkp(db, sizeof db, "m.db"); CHECK(file_eq(db, b, n), "m.db untouched");
+    free(b); CASE_DONE();
+}
+static void c_backup_exists_is_noop(void){
+    card_new("noop"); size_t n = 1u << 20; unsigned char *b = write_db(n);
+    CHECK(ed_backup_ensure(g_card, "u1", NULL, NULL) == ED_OK, "first");
+    char bak[600]; mkp(bak, sizeof bak, "diskOS/m.db.u1.bak");
+    struct timespec old[2] = {{1000000, 0}, {1000000, 0}};
+    CHECK(utimensat(AT_FDCWD, bak, old, 0) == 0, "backdate");
+    /* even with no space and a vanished m.db, an existing backup is a no-op */
+    ed_test_free_bytes = 0;
+    char db[600]; mkp(db, sizeof db, "m.db"); unlink(db);
+    CHECK(ed_backup_ensure(g_card, "u1", NULL, NULL) == ED_OK, "second");
+    struct stat s; CHECK(stat(bak, &s) == 0 && s.st_mtime == 1000000, "mtime unchanged");
+    free(b); CASE_DONE();
+}
+static void c_backup_no_space(void){
+    card_new("nospace"); size_t n = 1u << 20; unsigned char *b = write_db(n);
+    ed_test_free_bytes = (int64_t)n; /* short of the 16 MiB margin */
+    CHECK(ed_backup_ensure(g_card, "u1", NULL, NULL) == ED_NO_SPACE, "no space");
+    char dir[600]; mkp(dir, sizeof dir, "diskOS");
+    CHECK(!exists(dir) || dir_entries(dir) == 0, "no diskOS files");
+    ed_test_free_bytes = (int64_t)n + (16 << 20); /* exactly enough */
+    CHECK(ed_backup_ensure(g_card, "u1", NULL, NULL) == ED_OK, "exact fit ok");
+    free(b); CASE_DONE();
+}
+static int abort_always(void *ctx){ (void)ctx; return 1; }
+static int abort_counter(void *ctx){ (*(int *)ctx)++; return 0; }
+static void c_backup_abort_removes_part(void){
+    card_new("abort"); size_t n = 3u << 20; unsigned char *b = write_db(n);
+    ed_test_abort_after_chunks = 1;
+    CHECK(ed_backup_ensure(g_card, "u1", NULL, NULL) == ED_ABORTED, "aborted");
+    char bak[600], part[600], db[600], dir[600];
+    mkp(bak, sizeof bak, "diskOS/m.db.u1.bak"); mkp(part, sizeof part, "diskOS/m.db.u1.bak.part");
+    mkp(db, sizeof db, "m.db"); mkp(dir, sizeof dir, "diskOS");
+    CHECK(!exists(part) && !exists(bak), "no part, no bak");
+    CHECK(dir_entries(dir) == 0, "folder empty");
+    CHECK(file_eq(db, b, n), "m.db unchanged");
+    ed_test_abort_after_chunks = -1;
+    CHECK(ed_backup_ensure(g_card, "u1", abort_always, NULL) == ED_ABORTED, "caller abort_fn honoured");
+    CHECK(!exists(part) && !exists(bak), "still clean");
+    int calls = 0;
+    CHECK(ed_backup_ensure(g_card, "u1", abort_counter, &calls) == ED_OK && calls >= 3, "abort_fn checked before each of 3 chunks");
+    free(b); CASE_DONE();
+}
+static void c_backup_missing_db(void){
+    card_new("missing");
+    CHECK(ed_backup_ensure(g_card, "u1", NULL, NULL) == ED_NO_LIBRARY, "no library");
+    char dir[600]; mkp(dir, sizeof dir, "diskOS");
+    CHECK(!exists(dir), "no folder created");
+    CASE_DONE();
+}
+
 int main(void){
     struct { const char *name; void (*fn)(void); } cases[] = {
         {"fold_basic",         c_fold_basic},
@@ -188,6 +282,11 @@ int main(void){
         {"disc_get_missing_is_0",  c_disc_get_missing_is_0},
         {"disc_get_error_is_minus1", c_disc_get_error_is_minus1},
         {"disc_ddl_idempotent",    c_disc_ddl_idempotent},
+        {"backup_copies_exact_bytes", c_backup_copies_exact_bytes},
+        {"backup_exists_is_noop",  c_backup_exists_is_noop},
+        {"backup_no_space",        c_backup_no_space},
+        {"backup_abort_removes_part", c_backup_abort_removes_part},
+        {"backup_missing_db",      c_backup_missing_db},
     };
     int pass = 0, total = sizeof cases / sizeof cases[0];
     for(int i = 0; i < total; i++){

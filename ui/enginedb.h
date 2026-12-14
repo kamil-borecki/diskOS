@@ -46,4 +46,26 @@ int ed_rating_get(sqlite3 *disc, const char *path);
  * 1 on success, 0 on error or stars outside 0..5. */
 int ed_rating_set(sqlite3 *disc, const char *path, int stars, int64_t now);
 
+/* Outcome of the Engine-facing operations (backup here, the sync pass in later tasks). */
+typedef enum {
+    ED_OK = 0, ED_NO_LIBRARY, ED_UNCHANGED, ED_UNSUPPORTED, ED_NO_SPACE,
+    ED_BACKUP_FAILED, ED_BUSY, ED_ABORTED, ED_ERROR
+} ed_result;
+
+/* Returns non-zero to stop a long operation (card exported, shutdown). */
+typedef int (*ed_abort_fn)(void *ctx);
+
+/* One-time, fail-closed copy of <card_root>/Engine Library/Database2/m.db to
+ * Database2/diskOS/m.db.<uuid>.bak. ED_OK at once if that backup exists. Needs free space of at least
+ * size(m.db) + 16 MiB (else ED_NO_SPACE). Copies to .bak.part in 1 MiB chunks, checking abort_fn
+ * (may be NULL) before each chunk; abort -> .part removed, ED_ABORTED. Any I/O error removes .part and
+ * gives ED_BACKUP_FAILED. No m.db -> ED_NO_LIBRARY. Never opens m.db for writing. */
+ed_result ed_backup_ensure(const char *card_root, const char *uuid, ed_abort_fn abort_fn, void *ctx);
+
+#ifdef ED_TEST
+/* Host-test seams, built only with -DED_TEST. */
+extern int64_t ed_test_free_bytes;       /* -1 = use statvfs */
+extern int ed_test_abort_after_chunks;   /* -1 = off; N = abort once N chunks have been copied */
+#endif
+
 #endif
