@@ -68,7 +68,7 @@ typedef struct {
     const char *disc_db;     /* song.db path; must exist */
     ed_abort_fn abort_fn;    /* may be NULL; checked once before the backup and Engine write, and by the copy */
     void *abort_ctx;
-    int64_t now;             /* unix time for rows inserted by a pull */
+    int64_t now;             /* unix time: rows inserted by a pull, and last_pass_at */
 } ed_config;
 
 typedef struct {
@@ -78,7 +78,9 @@ typedef struct {
     int unmatched;   /* Engine rows with a resolvable path and no Disc match */
 } ed_stats;
 
-/* The pass (spec steps 2-9). Fails closed: the schema gate, the rollback-journal check and the one-time
+/* The pass (spec steps 2-9). ED_UNCHANGED, without opening Engine, when m.db's mtime and size, the SONG
+ * fingerprint (COUNT(*), MAX(ID)) and the pending ratings are as the last completed pass left them (meta
+ * keys engine_mtime, engine_size, disc_fingerprint, last_pass_at). Fails closed: the schema gate, the rollback-journal check and the one-time
  * backup all run before the only Engine write, UPDATE Track SET rating=? WHERE id=?, and any refusal or
  * error writes nothing to Engine. Logs one "enginedb: " summary line per pass, plus one line per refusal
  * or failure. stats may be NULL. */

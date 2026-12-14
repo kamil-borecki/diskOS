@@ -785,6 +785,51 @@ static void c_sync_unchanged_skips(void){
     CASE_DONE();
 }
 
+static ed_result run_sync_at(int64_t now, ed_stats *st){
+    ed_config c = { g_card, g_disc, NULL, NULL, now };
+    return ed_sync(&c, st);
+}
+
+static void c_sync_unchanged_with_stale_pending_skips(void){
+    sync_case("s_stale");
+    erow_t er[] = { { "../M/a.mp3", "a.mp3", 10, 100 } };
+    make_engine(3, 0, 3, "u1", er);
+    const char *songs[] = { cp("/M/a.mp3"), cp("/M/z.mp3") };
+    rrow_t rr[] = { { cp("/M/z.mp3"), 4, -1, 1, 100 } };   /* rated on the Disc, unknown to Engine */
+    make_disc(songs, rr);
+    ed_stats st;
+    CHECK(run_sync_at(1000, &st) == ED_OK && st.pulled == 1, "first pass");
+    int p = -1;
+    CHECK(disc_row(cp("/M/z.mp3"), NULL, NULL, &p, NULL) && p == 1, "z stays pending");
+    CHECK(run_sync_at(1010, &st) == ED_UNCHANGED, "a pending row the last pass already saw does not force a pass");
+    /* a rating made in the second the last pass started still counts as new */
+    sqlite3 *d; CHECK(sqlite3_open(g_disc, &d) == SQLITE_OK, "open disc");
+    CHECK(ed_rating_set(d, cp("/M/z.mp3"), 3, 1000) == 1, "rate"); sqlite3_close(d);
+    CHECK(run_sync_at(1020, &st) == ED_OK, "new rating forces a pass");
+    CHECK(run_sync_at(1030, &st) == ED_UNCHANGED, "then skips again");
+    CHECK(run_sync_at(500, &st) == ED_OK, "a clock set back never skips");
+    CASE_DONE();
+}
+
+static void c_sync_new_song_triggers_pull(void){
+    sync_case("s_newsong");
+    erow_t er[] = { { "../M/a.mp3", "a.mp3", 10, 100 }, { "../M/b.mp3", "b.mp3", 10, 80 } };
+    make_engine(3, 0, 3, "u1", er);
+    const char *songs[] = { cp("/M/a.mp3") };
+    make_disc_norat(songs);
+    ed_stats st;
+    CHECK(run_sync(&st) == ED_OK && st.pulled == 1 && st.unmatched == 1, "first pass");
+    CHECK(run_sync(&st) == ED_UNCHANGED, "nothing changed");
+    snap_t e; snap_engine(&e);
+    char mp[600]; engine_path(mp, sizeof mp, "m.db");
+    struct stat a, b; CHECK(stat(mp, &a) == 0, "stat");
+    disc_sql("INSERT INTO SONG(PATH,IS_CUE,IS_ISO) VALUES('" CARD_BASE "/s_newsong/M/b.mp3',0,0)");
+    CHECK(run_sync(&st) == ED_OK && st.pulled == 1 && st.unmatched == 0, "newly scanned song pulled");
+    int s = -1; CHECK(disc_row(cp("/M/b.mp3"), &s, NULL, NULL, NULL) && s == 4, "4 stars from Engine");
+    CHECK(stat(mp, &b) == 0 && a.st_mtim.tv_sec == b.st_mtim.tv_sec && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec && snap_same(&e), "m.db untouched");
+    CASE_DONE();
+}
+
 static char g_hook_path[600];
 static int g_hook_ui_style;
 static void hook_change_row(sqlite3 *disc){
@@ -1121,6 +1166,8 @@ int main(void){
         {"sync_new_library_keeps_disc", c_sync_new_library_keeps_disc},
         {"sync_new_library_unmatched_stays_pending", c_sync_new_library_unmatched_stays_pending},
         {"sync_unchanged_skips",   c_sync_unchanged_skips},
+        {"sync_unchanged_with_stale_pending_skips", c_sync_unchanged_with_stale_pending_skips},
+        {"sync_new_song_triggers_pull", c_sync_new_song_triggers_pull},
         {"sync_keeps_change_made_during_pass", c_sync_keeps_change_made_during_pass},
         {"sync_keeps_change_during_pull", c_sync_keeps_change_during_pull},
         {"sync_corrupt_engine_is_error", c_sync_corrupt_engine_is_error},

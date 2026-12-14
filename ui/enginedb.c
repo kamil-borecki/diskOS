@@ -325,7 +325,13 @@ static ed_result open_disc(const char *path, sqlite3 **out){
     return ED_OK;
 }
 
-typedef struct { char uuid[ED_UUID_MAX], mtime[48], size[32]; int pending; } ed_meta;
+typedef struct {
+    char uuid[ED_UUID_MAX], mtime[48], size[32], fp[48], last[32];   /* as stored by the last completed pass */
+    char fp_now[48];          /* the Disc library fingerprint now: SONG COUNT(*), MAX(ID) */
+    int64_t last_at;          /* last_pass_at, valid when last_ok */
+    int last_ok;
+    int fresh;                /* a pending row rated at or after the last pass (or no usable last_pass_at) */
+} ed_meta;
 
 static ed_result read_meta(sqlite3 *d, ed_meta *m){
     memset(m, 0, sizeof *m);
@@ -338,14 +344,31 @@ static ed_result read_meta(sqlite3 *d, ed_meta *m){
         if(!strcmp(k, "engine_uuid")) snprintf(m->uuid, sizeof m->uuid, "%s", v);
         else if(!strcmp(k, "engine_mtime")) snprintf(m->mtime, sizeof m->mtime, "%s", v);
         else if(!strcmp(k, "engine_size")) snprintf(m->size, sizeof m->size, "%s", v);
+        else if(!strcmp(k, "disc_fingerprint")) snprintf(m->fp, sizeof m->fp, "%s", v);
+        else if(!strcmp(k, "last_pass_at")) snprintf(m->last, sizeof m->last, "%s", v);
     }
     if(rc != SQLITE_DONE){ ed_result r = sq_fail(d, rc, "read DISKOS_ENGINE_META"); sqlite3_finalize(st); return r; }
     sqlite3_finalize(st);
-    rc = sqlite3_prepare_v2(d, "SELECT EXISTS(SELECT 1 FROM DISKOS_RATINGS WHERE PENDING=1);", -1, &st, NULL);
+    rc = sqlite3_prepare_v2(d, "SELECT COUNT(*), IFNULL(MAX(ID),0) FROM SONG;", -1, &st, NULL);
+    if(rc != SQLITE_OK) return sq_fail(d, rc, "read SONG fingerprint");
+    rc = sqlite3_step(st);
+    if(rc != SQLITE_ROW){ ed_result r = sq_fail(d, rc, "read SONG fingerprint"); sqlite3_finalize(st); return r; }
+    snprintf(m->fp_now, sizeof m->fp_now, "%lld:%lld", (long long)sqlite3_column_int64(st, 0), (long long)sqlite3_column_int64(st, 1));
+    sqlite3_finalize(st);
+    char *end = NULL;
+    errno = 0;
+    long long v = strtoll(m->last, &end, 10);
+    m->last_ok = m->last[0] && end && !*end && errno == 0;
+    m->last_at = v;
+    m->fresh = 1;
+    if(!m->last_ok) return ED_OK;
+    /* >=, not >: a rating made in the second the last pass started may postdate what that pass read */
+    rc = sqlite3_prepare_v2(d, "SELECT EXISTS(SELECT 1 FROM DISKOS_RATINGS WHERE PENDING=1 AND UPDATED_AT>=?1);", -1, &st, NULL);
     if(rc != SQLITE_OK) return sq_fail(d, rc, "read DISKOS_RATINGS");
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)m->last_at);
     rc = sqlite3_step(st);
     if(rc != SQLITE_ROW){ ed_result r = sq_fail(d, rc, "read DISKOS_RATINGS"); sqlite3_finalize(st); return r; }
-    m->pending = sqlite3_column_int(st, 0);
+    m->fresh = sqlite3_column_int(st, 0);
     sqlite3_finalize(st);
     return ED_OK;
 }
@@ -650,9 +673,12 @@ static int meta_put(sqlite3_stmt *st, const char *k, const char *v){
 }
 
 /* One Disc transaction. A row is cleared only if STARS and UPDATED_AT are still what the pass read, so a
- * rating changed during the pass stays pending; its BASE still records what Engine holds now. */
+ * rating changed during the pass stays pending; its BASE still records what Engine holds now. The meta it
+ * stores (Engine mtime/size, uuid, the SONG fingerprint fp read before the Disc load, last_pass_at = now)
+ * lets the next pass skip when nothing changed; after a change during the pass the fingerprint is stored
+ * empty so the next pass cannot skip. */
 static ed_result disc_write(ed_pass *p, const ed_config *cfg, int newlib, const char *uuid,
-                            const char *mt, const char *sz, ed_stats *stats){
+                            const char *mt, const char *sz, const char *fp, ed_stats *stats){
 #ifdef ED_TEST
     if(ed_test_before_disc_commit) ed_test_before_disc_commit(p->disc);
 #endif
@@ -665,7 +691,9 @@ static ed_result disc_write(ed_pass *p, const ed_config *cfg, int newlib, const 
     };
     sqlite3_stmt *st[NST] = { 0 };
     ed_result r = ED_ERROR;
-    int pulled = 0, won = 0;
+    int pulled = 0, won = 0, changed = 0;
+    char now[32];
+    snprintf(now, sizeof now, "%lld", (long long)cfg->now);
     int rc = sqlite3_exec(p->disc, "BEGIN IMMEDIATE;", 0, 0, 0);
     if(rc != SQLITE_OK) return sq_fail(p->disc, rc, "begin song.db write");
     /* A new library does not know the Disc's unmatched ratings: BASE NULL, rated rows pending until it does. */
@@ -699,6 +727,7 @@ static ed_result disc_write(ed_pass *p, const ed_config *cfg, int newlib, const 
             continue;
         }
         /* changed (or inserted) on the Disc during the pass: keep it pending, record Engine's value */
+        changed++;
         sqlite3_bind_int(st[BAS], 1, e->fin);
         sqlite3_bind_text(st[BAS], 2, d->path, -1, SQLITE_STATIC);
         rc = sqlite3_step(st[BAS]);
@@ -706,7 +735,9 @@ static ed_result disc_write(ed_pass *p, const ed_config *cfg, int newlib, const 
         if(rc != SQLITE_DONE){ r = sq_fail(p->disc, rc, "song.db write"); goto out; }
     }
     if((rc = meta_put(st[META], "engine_uuid", uuid)) != SQLITE_OK || (rc = meta_put(st[META], "engine_mtime", mt)) != SQLITE_OK ||
-       (rc = meta_put(st[META], "engine_size", sz)) != SQLITE_OK){
+       (rc = meta_put(st[META], "engine_size", sz)) != SQLITE_OK ||
+       (rc = meta_put(st[META], "disc_fingerprint", changed ? "" : fp)) != SQLITE_OK ||
+       (rc = meta_put(st[META], "last_pass_at", now)) != SQLITE_OK){
         r = sq_fail(p->disc, rc, "song.db meta write"); goto out;
     }
     for(int i = 0; i < NST; i++){ sqlite3_finalize(st[i]); st[i] = NULL; }
@@ -743,7 +774,10 @@ static ed_result sync_pass(const ed_config *cfg, ed_stats *stats, ed_pass *p){
     if((r = read_meta(p->disc, &m)) != ED_OK) return r;
     char mt[48], sz[32];
     fmt_stat(&st, mt, sizeof mt, sz, sizeof sz);
-    if(!strcmp(m.mtime, mt) && !strcmp(m.size, sz) && !m.pending) return ED_UNCHANGED;
+    /* Nothing to do when Engine's file, the Disc's song list and the Disc's pending ratings are all as the
+     * last completed pass left them. A clock set back since then (now < last_pass_at) never skips. */
+    if(!strcmp(m.mtime, mt) && !strcmp(m.size, sz) && !strcmp(m.fp, m.fp_now) &&
+       m.last_ok && cfg->now >= m.last_at && !m.fresh) return ED_UNCHANGED;
 
     if((r = engine_precheck(dbp, walp)) != ED_OK) return r;
     int rc = sqlite3_open_v2(dbp, &p->eng, SQLITE_OPEN_READWRITE, NULL);
@@ -774,7 +808,7 @@ static ed_result sync_pass(const ed_config *cfg, ed_stats *stats, ed_pass *p){
     p->eng = NULL;
     if(stat(dbp, &st) != 0){ fprintf(stderr, "enginedb: sync: stat %s: %s\n", dbp, strerror(errno)); return ED_ERROR; }
     fmt_stat(&st, mt, sizeof mt, sz, sizeof sz);
-    return disc_write(p, cfg, newlib, uuid, mt, sz, stats);
+    return disc_write(p, cfg, newlib, uuid, mt, sz, m.fp_now, stats);
 }
 
 static void close_db(sqlite3 *db){
