@@ -898,8 +898,12 @@ static void c_sync_corrupt_engine_is_error(void){
     free(junk); CASE_DONE();
 }
 
-/* Hold BEGIN EXCLUSIVE on path in a child process until the returned fd is closed. */
-static pid_t hold_exclusive(const char *path, int *release_fd){
+/* Hold a lock on path in a child process until the returned fd is closed. sql opens the transaction:
+ * LOCK_EXCLUSIVE, LOCK_RESERVED (a writer, as a running scan holds song.db) or LOCK_SHARED (a reader). */
+#define LOCK_EXCLUSIVE "BEGIN EXCLUSIVE"
+#define LOCK_RESERVED  "BEGIN IMMEDIATE"
+#define LOCK_SHARED    "BEGIN; SELECT COUNT(*) FROM sqlite_master"
+static pid_t hold_lock(const char *path, const char *sql, int *release_fd){
     int up[2], down[2];
     CHECK(pipe(up) == 0 && pipe(down) == 0, "pipes");
     fflush(NULL);
@@ -908,7 +912,7 @@ static pid_t hold_exclusive(const char *path, int *release_fd){
         close(up[0]); close(down[1]);
         sqlite3 *d;
         if(sqlite3_open_v2(path, &d, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK) _exit(1);
-        if(sqlite3_exec(d, "BEGIN EXCLUSIVE", 0, 0, 0) != SQLITE_OK) _exit(1);
+        if(sqlite3_exec(d, sql, 0, 0, 0) != SQLITE_OK) _exit(1);
         char c = 1; if(write(up[1], &c, 1) != 1) _exit(1);
         while(read(down[0], &c, 1) > 0){}
         sqlite3_exec(d, "ROLLBACK", 0, 0, 0); sqlite3_close(d);
@@ -931,7 +935,7 @@ static void c_sync_busy_engine_is_busy(void){
     make_disc(songs, rr);
     snap_t d; snap(&d, g_disc);
     char p[600]; engine_path(p, sizeof p, "m.db");
-    int rel; pid_t pid = hold_exclusive(p, &rel);
+    int rel; pid_t pid = hold_lock(p, LOCK_EXCLUSIVE, &rel);
     double t0 = now_s();
     ed_result r = run_sync(NULL);
     double dt = now_s() - t0;
@@ -951,7 +955,7 @@ static void c_sync_busy_disc_is_busy(void){
     rrow_t rr[] = { { cp("/M/a.mp3"), 3, -1, 1, 100 } };
     make_disc(songs, rr);
     snap_t e; snap_engine(&e);
-    int rel; pid_t pid = hold_exclusive(g_disc, &rel);
+    int rel; pid_t pid = hold_lock(g_disc, LOCK_EXCLUSIVE, &rel);
     double t0 = now_s();
     ed_result r = run_sync(NULL);
     double dt = now_s() - t0;
@@ -959,6 +963,136 @@ static void c_sync_busy_disc_is_busy(void){
     CHECK(r == ED_BUSY && dt < 3.0, "busy within 3 s");
     CHECK(snap_same(&e), "Engine unchanged");
     int p = -1; CHECK(disc_row(cp("/M/a.mp3"), NULL, NULL, &p, NULL) && p == 1, "still pending");
+    CASE_DONE();
+}
+
+/* Fixture for the write-phase cases: a (pending 3, Engine 0) needs an Engine write, b (Engine 5) a pull. */
+static void write_phase_fixture(const char *name){
+    sync_case(name);
+    erow_t er[] = { { "../M/a.mp3", "a.mp3", 10, 0 }, { "../M/b.mp3", "b.mp3", 10, 100 } };
+    make_engine(3, 0, 3, "u1", er);
+    const char *songs[] = { cp("/M/a.mp3"), cp("/M/b.mp3") };
+    rrow_t rr[] = { { cp("/M/a.mp3"), 3, -1, 1, 100 } };
+    make_disc(songs, rr);
+}
+
+static void c_sync_disc_write_locked_writes_nothing(void){
+    /* A scan holds song.db's write lock (RESERVED) for the whole pass: reads still work, so the pass gets as
+     * far as the write phase. Neither side may be written. */
+    write_phase_fixture("s_busy_disc_reserved");
+    snap_t e, d; snap_engine(&e); snap(&d, g_disc);
+    int rel; pid_t pid = hold_lock(g_disc, LOCK_RESERVED, &rel);
+    ed_stats st;
+    double t0 = now_s();
+    ed_result r = run_sync(&st);
+    double dt = now_s() - t0;
+    close(rel); waitpid(pid, NULL, 0);
+    CHECK(r == ED_BUSY && dt < 3.0, "busy within 3 s");
+    CHECK(snap_same(&e), "Engine bytes unchanged");
+    CHECK(snap_same(&d), "song.db unchanged");
+    CHECK(st.written == 0 && st.pulled == 0, "nothing counted");
+    CHECK(run_sync(&st) == ED_OK && st.written == 1 && st.pulled == 1, "retry once the scan is done");
+    CHECK(eng_rating("../M/a.mp3", NULL) == 60, "written on the retry");
+    int s = -1, b = -1, p = -1;
+    CHECK(disc_row(cp("/M/a.mp3"), &s, &b, &p, NULL) && s == 3 && b == 3 && p == 0, "Disc synced on the retry");
+    CASE_DONE();
+}
+
+static void c_sync_engine_commit_busy_rolls_back_disc(void){
+    /* A reader holds m.db for the whole pass: Engine's COMMIT cannot get its lock. The Disc must be rolled
+     * back with it. */
+    write_phase_fixture("s_eng_commit_busy");
+    snap_t e, d; snap_engine(&e); snap(&d, g_disc);
+    char mp[600]; engine_path(mp, sizeof mp, "m.db");
+    int rel; pid_t pid = hold_lock(mp, LOCK_SHARED, &rel);
+    ed_stats st;
+    double t0 = now_s();
+    ed_result r = run_sync(&st);
+    double dt = now_s() - t0;
+    close(rel); waitpid(pid, NULL, 0);
+    CHECK(r == ED_BUSY && dt < 3.0, "busy within 3 s");
+    CHECK(snap_same(&e), "Engine bytes unchanged");
+    CHECK(snap_same(&d), "song.db rolled back");
+    CHECK(st.written == 0 && st.pulled == 0, "nothing counted");
+    char j[600]; engine_path(j, sizeof j, "m.db-journal"); CHECK(!exists(j), "no journal left");
+    CHECK(run_sync(&st) == ED_OK && eng_rating("../M/a.mp3", NULL) == 60, "retry writes");
+    CASE_DONE();
+}
+
+static void c_sync_disc_commit_busy_after_engine_commit(void){
+    /* The one case that leaves Engine written and the Disc not: a reader holds song.db past the busy timeout
+     * so the Disc's COMMIT, the last step, fails after Engine's. The next pass settles on Engine's value. */
+    write_phase_fixture("s_disc_commit_busy");
+    snap_t d; snap(&d, g_disc);
+    int rel; pid_t pid = hold_lock(g_disc, LOCK_SHARED, &rel);
+    ed_stats st;
+    ed_result r = run_sync(&st);
+    close(rel); waitpid(pid, NULL, 0);
+    CHECK(r == ED_BUSY, "busy");
+    CHECK(eng_rating("../M/a.mp3", NULL) == 60 && st.written == 1, "Engine written, and the summary says so");
+    CHECK(snap_same(&d), "song.db rolled back");
+    int s = -1, b = -1, p = -1;
+    CHECK(disc_row(cp("/M/a.mp3"), &s, &b, &p, NULL) && s == 3 && b == -1 && p == 1, "row still pending");
+    CHECK(run_sync(&st) == ED_OK && st.written == 0, "next pass writes nothing more");
+    CHECK(disc_row(cp("/M/a.mp3"), &s, &b, &p, NULL) && s == 3 && b == 3 && p == 0, "and settles on Engine's 3");
+    CHECK(disc_row(cp("/M/b.mp3"), &s, NULL, NULL, NULL) && s == 5, "pull done too");
+    CASE_DONE();
+}
+
+static void c_sync_insert_conflict_keeps_disc_rating(void){
+    /* b is pulled (no Disc row) while the UI rates it during the pass: the insert conflicts and the new
+     * rating stays pending, with BASE = Engine's value, so the next pass delivers it. a is written meanwhile. */
+    write_phase_fixture("s_insert_conflict");
+    snprintf(g_hook_path, sizeof g_hook_path, "%s", cp("/M/b.mp3"));
+    g_hook_ui_style = 1;
+    ed_test_before_disc_commit = hook_change_row;
+    ed_stats st;
+    CHECK(run_sync(&st) == ED_OK, "ok");
+    ed_test_before_disc_commit = NULL;
+    CHECK(eng_rating("../M/a.mp3", NULL) == 60 && st.written == 1, "a written");
+    CHECK(eng_rating("../M/b.mp3", NULL) == 100, "b untouched in Engine");
+    int s = -1, b = -1, p = -1;
+    CHECK(disc_row(cp("/M/b.mp3"), &s, &b, &p, NULL) && s == 1 && b == 5 && p == 1, "new rating kept pending, BASE 5");
+    CHECK(st.pulled == 0, "the conflicting insert is not a pull");
+    CHECK(disc_row(cp("/M/a.mp3"), &s, &b, &p, NULL) && s == 3 && b == 3 && p == 0, "a synced");
+    char fp[64]; CHECK(disc_meta("disc_fingerprint", fp, sizeof fp) && !fp[0], "the next pass cannot skip");
+    CHECK(run_sync(&st) == ED_OK && st.written == 1, "next pass");
+    CHECK(eng_rating("../M/b.mp3", NULL) == 20, "the Disc rating reaches Engine");
+    CHECK(disc_row(cp("/M/b.mp3"), &s, &b, &p, NULL) && s == 1 && b == 1 && p == 0, "then synced");
+    CASE_DONE();
+}
+
+static int g_abort_at, g_abort_n;
+static int abort_from_call(void *ctx){ (void)ctx; return ++g_abort_n >= g_abort_at; }   /* stays set, as an export does */
+static void c_sync_abort_writes_nothing(void){
+    /* Abort at every point abort_fn is consulted in a pass that needs a write and a fresh backup of a
+     * 3-chunk m.db: before the backup, before each chunk, and after the copy is complete. */
+    char part[600];
+    int after_copy = 0;
+    for(g_abort_at = 1; ; g_abort_at++){
+        CHECK(g_abort_at < 50, "bounded");
+        write_phase_fixture("s_abort");
+        engine_sql("CREATE TABLE pad(x); INSERT INTO pad VALUES(zeroblob(2500000))");
+        snap_t e, d; snap_engine(&e); snap(&d, g_disc);
+        g_abort_n = 0;
+        ed_stats st;
+        ed_result r = run_sync_cfg(abort_from_call, NULL, &st);
+        if(r == ED_OK){
+            CHECK(g_abort_n < g_abort_at, "every abort was honoured");
+            free(e.b); free(d.b);
+            break;
+        }
+        CHECK(r == ED_ABORTED, "aborted");
+        CHECK(snap_same(&e) && snap_same(&d), "nothing written on either side");
+        CHECK(st.written == 0 && st.pulled == 0, "nothing counted");
+        engine_path(part, sizeof part, "diskOS/m.db.u1.bak.part");
+        CHECK(!exists(part), "no partial copy");
+        if(bak_exists("u1")) after_copy = 1;
+        free(e.b); free(d.b);
+    }
+    CHECK(g_abort_at >= 6, "abort_fn consulted before the backup, before each of 4 reads, and after");
+    CHECK(after_copy, "an abort after the copy completed still writes nothing");
+    CHECK(eng_rating("../M/a.mp3", NULL) == 60, "written once nothing aborts");
     CASE_DONE();
 }
 
@@ -1173,6 +1307,11 @@ int main(void){
         {"sync_corrupt_engine_is_error", c_sync_corrupt_engine_is_error},
         {"sync_busy_engine_is_busy", c_sync_busy_engine_is_busy},
         {"sync_busy_disc_is_busy", c_sync_busy_disc_is_busy},
+        {"sync_disc_write_locked_writes_nothing", c_sync_disc_write_locked_writes_nothing},
+        {"sync_engine_commit_busy_rolls_back_disc", c_sync_engine_commit_busy_rolls_back_disc},
+        {"sync_disc_commit_busy_after_engine_commit", c_sync_disc_commit_busy_after_engine_commit},
+        {"sync_insert_conflict_keeps_disc_rating", c_sync_insert_conflict_keeps_disc_rating},
+        {"sync_abort_writes_nothing", c_sync_abort_writes_nothing},
         {"sync_wal_refused",       c_sync_wal_refused},
         {"sync_hot_journal_rolled_back_first", c_sync_hot_journal_rolled_back_first},
         {"sync_engine_changed_during_pass_is_busy", c_sync_engine_changed_during_pass_is_busy},

@@ -66,7 +66,7 @@ ed_result ed_backup_ensure(const char *card_root, const char *uuid, ed_abort_fn 
 typedef struct {
     const char *card_root;   /* ED_CARD_ROOT on the device */
     const char *disc_db;     /* song.db path; must exist */
-    ed_abort_fn abort_fn;    /* may be NULL; checked once before the backup and Engine write, and by the copy */
+    ed_abort_fn abort_fn;    /* may be NULL; when Engine needs writing, checked before and after the backup, and by the copy */
     void *abort_ctx;
     int64_t now;             /* unix time: rows inserted by a pull, and last_pass_at */
 } ed_config;
@@ -80,18 +80,28 @@ typedef struct {
 
 /* The pass (spec steps 2-9). ED_UNCHANGED, without opening Engine, when m.db's mtime and size, the SONG
  * fingerprint (COUNT(*), MAX(ID)) and the pending ratings are as the last completed pass left them (meta
- * keys engine_mtime, engine_size, disc_fingerprint, last_pass_at). Fails closed: the schema gate, the rollback-journal check and the one-time
- * backup all run before the only Engine write, UPDATE Track SET rating=? WHERE id=?, and any refusal or
- * error writes nothing to Engine. Logs one "enginedb: " summary line per pass, plus one line per refusal
- * or failure. stats may be NULL. */
+ * keys engine_mtime, engine_size, disc_fingerprint, last_pass_at). Fails closed: the rollback-journal check,
+ * the schema gate and the one-time backup all run before the only Engine write, UPDATE Track SET rating=?
+ * WHERE id=?. The song.db write lock is taken before Engine's, and Engine commits just before song.db.
+ * m.db can be written in only two ways:
+ *  - by SQLite itself, at the pass's first read of m.db, if it finds a hot journal (m.db-journal left by a
+ *    writer that stopped mid-transaction): it rolls m.db back to its last committed state and deletes the
+ *    journal. That happens before the gate, so also in a pass that is then refused, and before the backup;
+ *  - by the UPDATE, which is committed only in an ED_OK pass, or in a pass whose Engine COMMIT succeeded and
+ *    whose last song.db steps (two meta writes, COMMIT) then failed: ED_BUSY or ED_ERROR with
+ *    stats->written > 0 and a log line. The Disc rows stay as they were, still pending, and the next pass
+ *    settles them on the values Engine now holds; a rating changed on the Disc before that next pass is
+ *    then replaced by Engine's value.
+ * Every other refusal or error leaves m.db as it was. Logs one "enginedb: " summary line per pass, plus one
+ * line per refusal or failure. stats may be NULL. */
 ed_result ed_sync(const ed_config *cfg, ed_stats *stats);
 
 #ifdef ED_TEST
 /* Host-test seams, built only with -DED_TEST. */
 extern int64_t ed_test_free_bytes;       /* -1 = use statvfs */
 extern int ed_test_abort_after_chunks;   /* -1 = off; N = abort once N chunks have been copied */
-/* Called after the Engine phase, before the Disc transaction: a change made here is a change made
- * during the pass. */
+/* Called after the reads and the backup, just before the write transactions begin (song.db's, then
+ * Engine's): a change made here is a change made during the pass. */
 extern void (*ed_test_before_disc_commit)(sqlite3 *disc);
 #endif
 

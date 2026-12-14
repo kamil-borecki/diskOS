@@ -620,82 +620,49 @@ static size_t decide(ed_pass *p, int newlib){
     return nw;
 }
 
-/* The only write to Engine: one transaction of UPDATE Track SET rating = ? WHERE id = ?, after the backup,
- * and only if nobody committed to m.db since it was read. The backup runs with no Engine transaction open:
- * its close(2) of m.db would drop any POSIX lock this process held on the file. */
-static ed_result engine_write(ed_pass *p, const ed_config *cfg, const char *uuid, int64_t dv0, ed_stats *stats){
-    if(cfg->abort_fn && cfg->abort_fn(cfg->abort_ctx)){
-        fprintf(stderr, "enginedb: sync: aborted before the Engine write\n");
-        return ED_ABORTED;
-    }
-    ed_result r = ed_backup_ensure(cfg->card_root, uuid, cfg->abort_fn, cfg->abort_ctx);
-    if(r != ED_OK){ fprintf(stderr, "enginedb: sync: no Engine write without a backup (%s)\n", res_name(r)); return r; }
+/* Engine half of the write phase: BEGIN IMMEDIATE on m.db, refused if anyone committed to it since it was
+ * read, then the only statement that ever writes to Engine, UPDATE Track SET rating = ? WHERE id = ?, once per
+ * target, each changing exactly one row. Leaves the transaction open; on failure the caller rolls it back. */
+static ed_result engine_update(ed_pass *p, int64_t dv0, int *n){
     int rc = sqlite3_exec(p->eng, "BEGIN IMMEDIATE;", 0, 0, 0);
     if(rc != SQLITE_OK) return sq_fail(p->eng, rc, "begin Engine write");
-    sqlite3_stmt *st = NULL;
     int64_t dv = 0;
-    int n = 0;
-    if((rc = data_version(p->eng, &dv)) != SQLITE_OK){ r = sq_fail(p->eng, rc, "Engine data_version"); goto fail; }
-    if(dv != dv0){ fprintf(stderr, "enginedb: sync: Engine library changed during the pass, retry later\n"); r = ED_BUSY; goto fail; }
+    if((rc = data_version(p->eng, &dv)) != SQLITE_OK) return sq_fail(p->eng, rc, "Engine data_version");
+    if(dv != dv0){ fprintf(stderr, "enginedb: sync: Engine library changed during the pass, retry later\n"); return ED_BUSY; }
+    sqlite3_stmt *st;
     rc = sqlite3_prepare_v2(p->eng, "UPDATE Track SET rating = ? WHERE id = ?", -1, &st, NULL);
-    if(rc != SQLITE_OK){ r = sq_fail(p->eng, rc, "prepare Engine write"); goto fail; }
-    for(size_t i = 0; i < p->ne; i++){
+    if(rc != SQLITE_OK) return sq_fail(p->eng, rc, "prepare Engine write");
+    ed_result r = ED_OK;
+    for(size_t i = 0; i < p->ne && r == ED_OK; i++){
         const ed_erow *e = &p->er[i];
         if(e->target < 0) continue;
         sqlite3_bind_int(st, 1, e->target);
         sqlite3_bind_int64(st, 2, e->id);
         rc = sqlite3_step(st);
-        if(rc != SQLITE_DONE){ r = sq_fail(p->eng, rc, "Engine write"); goto fail; }
-        if(sqlite3_changes(p->eng) != 1){
+        if(rc != SQLITE_DONE) r = sq_fail(p->eng, rc, "Engine write");
+        else if(sqlite3_changes(p->eng) != 1){
             fprintf(stderr, "enginedb: sync: Engine Track id %lld not updated\n", (long long)e->id);
-            r = ED_ERROR; goto fail;
-        }
+            r = ED_ERROR;
+        } else (*n)++;
         sqlite3_reset(st);
-        n++;
     }
-    sqlite3_finalize(st); st = NULL;
-    rc = sqlite3_exec(p->eng, "COMMIT;", 0, 0, 0);
-    if(rc != SQLITE_OK){ r = sq_fail(p->eng, rc, "commit Engine write"); goto fail; }
-    stats->written = n;
-    return ED_OK;
-fail:
     sqlite3_finalize(st);
-    if(!sqlite3_get_autocommit(p->eng)) sqlite3_exec(p->eng, "ROLLBACK;", 0, 0, 0);
     return r;
 }
 
-static int meta_put(sqlite3_stmt *st, const char *k, const char *v){
-    sqlite3_bind_text(st, 1, k, -1, SQLITE_STATIC);
-    sqlite3_bind_text(st, 2, v, -1, SQLITE_STATIC);
-    int rc = sqlite3_step(st);
-    sqlite3_reset(st);
-    return rc == SQLITE_DONE ? SQLITE_OK : rc;
-}
-
-/* One Disc transaction. A row is cleared only if STARS and UPDATED_AT are still what the pass read, so a
- * rating changed during the pass stays pending; its BASE still records what Engine holds now. The meta it
- * stores (Engine mtime/size, uuid, the SONG fingerprint fp read before the Disc load, last_pass_at = now)
- * lets the next pass skip when nothing changed; after a change during the pass the fingerprint is stored
- * empty so the next pass cannot skip. */
-static ed_result disc_write(ed_pass *p, const ed_config *cfg, int newlib, const char *uuid,
-                            const char *mt, const char *sz, const char *fp, ed_stats *stats){
-#ifdef ED_TEST
-    if(ed_test_before_disc_commit) ed_test_before_disc_commit(p->disc);
-#endif
-    enum { CLR, BAS, INS, META, NST };
+/* Disc half, inside the Disc's write transaction: the new-library reset, then each row's clear, insert or
+ * BASE update. A row is cleared only if STARS and UPDATED_AT are still what the pass read, so a rating changed
+ * during the pass stays pending; its BASE still records what Engine holds now. */
+static ed_result disc_rows(ed_pass *p, const ed_config *cfg, int newlib, int *pulled, int *won, int *changed){
+    enum { CLR, BAS, INS, NST };
     static const char *const sql[NST] = {
         "UPDATE DISKOS_RATINGS SET PENDING=0, BASE=?1, STARS=?1 WHERE PATH=?2 AND STARS=?3 AND UPDATED_AT=?4;",
         "UPDATE DISKOS_RATINGS SET BASE=?1 WHERE PATH=?2;",
         "INSERT INTO DISKOS_RATINGS(PATH,STARS,BASE,PENDING,UPDATED_AT) VALUES(?1,?2,?2,0,?3) ON CONFLICT(PATH) DO NOTHING;",
-        "INSERT INTO DISKOS_ENGINE_META(K,V) VALUES(?1,?2) ON CONFLICT(K) DO UPDATE SET V=excluded.V;",
     };
     sqlite3_stmt *st[NST] = { 0 };
     ed_result r = ED_ERROR;
-    int pulled = 0, won = 0, changed = 0;
-    char now[32];
-    snprintf(now, sizeof now, "%lld", (long long)cfg->now);
-    int rc = sqlite3_exec(p->disc, "BEGIN IMMEDIATE;", 0, 0, 0);
-    if(rc != SQLITE_OK) return sq_fail(p->disc, rc, "begin song.db write");
+    int rc;
     /* A new library does not know the Disc's unmatched ratings: BASE NULL, rated rows pending until it does. */
     if(newlib && (rc = sqlite3_exec(p->disc, "UPDATE DISKOS_RATINGS SET BASE=NULL, PENDING=CASE WHEN STARS>0 THEN 1 "
                                     "ELSE PENDING END WHERE BASE IS NOT NULL OR (STARS>0 AND PENDING=0);", 0, 0, 0)) != SQLITE_OK){
@@ -719,36 +686,103 @@ static ed_result disc_write(ed_pass *p, const ed_config *cfg, int newlib, const 
             sqlite3_bind_int64(s, 4, (sqlite3_int64)d->upd);
         }
         rc = sqlite3_step(s);
-        sqlite3_reset(s);
         if(rc != SQLITE_DONE){ r = sq_fail(p->disc, rc, "song.db write"); goto out; }
+        sqlite3_reset(s);
         if(sqlite3_changes(p->disc) == 1){
-            pulled += e->act == ACT_PULL || e->act == ACT_INSERT;
-            won += e->act == ACT_WON;
+            *pulled += e->act == ACT_PULL || e->act == ACT_INSERT;
+            *won += e->act == ACT_WON;
             continue;
         }
         /* changed (or inserted) on the Disc during the pass: keep it pending, record Engine's value */
-        changed++;
+        (*changed)++;
         sqlite3_bind_int(st[BAS], 1, e->fin);
         sqlite3_bind_text(st[BAS], 2, d->path, -1, SQLITE_STATIC);
         rc = sqlite3_step(st[BAS]);
-        sqlite3_reset(st[BAS]);
         if(rc != SQLITE_DONE){ r = sq_fail(p->disc, rc, "song.db write"); goto out; }
+        sqlite3_reset(st[BAS]);
     }
-    if((rc = meta_put(st[META], "engine_uuid", uuid)) != SQLITE_OK || (rc = meta_put(st[META], "engine_mtime", mt)) != SQLITE_OK ||
-       (rc = meta_put(st[META], "engine_size", sz)) != SQLITE_OK ||
-       (rc = meta_put(st[META], "disc_fingerprint", changed ? "" : fp)) != SQLITE_OK ||
-       (rc = meta_put(st[META], "last_pass_at", now)) != SQLITE_OK){
-        r = sq_fail(p->disc, rc, "song.db meta write"); goto out;
-    }
-    for(int i = 0; i < NST; i++){ sqlite3_finalize(st[i]); st[i] = NULL; }
-    rc = sqlite3_exec(p->disc, "COMMIT;", 0, 0, 0);
-    if(rc != SQLITE_OK){ r = sq_fail(p->disc, rc, "commit song.db write"); goto out; }
-    stats->pulled = pulled;
-    stats->engine_won = won;
     r = ED_OK;
 out:
     for(int i = 0; i < NST; i++) sqlite3_finalize(st[i]);
-    if(r != ED_OK && !sqlite3_get_autocommit(p->disc)) sqlite3_exec(p->disc, "ROLLBACK;", 0, 0, 0);
+    return r;
+}
+
+/* Upsert n pairs kv[2i] = kv[2i+1] into DISKOS_ENGINE_META. */
+static ed_result meta_write(sqlite3 *d, const char *const *kv, int n){
+    sqlite3_stmt *st;
+    int rc = sqlite3_prepare_v2(d, "INSERT INTO DISKOS_ENGINE_META(K,V) VALUES(?1,?2) ON CONFLICT(K) DO UPDATE SET V=excluded.V;",
+                                -1, &st, NULL);
+    if(rc != SQLITE_OK) return sq_fail(d, rc, "prepare song.db meta write");
+    for(int i = 0; i < n; i++){
+        sqlite3_bind_text(st, 1, kv[2 * i], -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 2, kv[2 * i + 1], -1, SQLITE_STATIC);
+        rc = sqlite3_step(st);
+        if(rc != SQLITE_DONE){ ed_result r = sq_fail(d, rc, "song.db meta write"); sqlite3_finalize(st); return r; }
+        sqlite3_reset(st);
+    }
+    sqlite3_finalize(st);
+    return ED_OK;
+}
+
+/* The write phase. When Engine needs writing: an abort check, the one-time backup (run with no transaction
+ * open: its close(2) of m.db would drop any POSIX lock this process held on the file), another abort check.
+ * Then the Disc's BEGIN IMMEDIATE comes first, so a busy song.db (a running scan holds its write lock) stops
+ * the pass before Engine is touched; then Engine's transaction and UPDATEs, the Disc rows and the meta that
+ * does not depend on m.db's file. Any failure up to here rolls back both sides. Engine COMMIT, then m.db's
+ * mtime and size go into the meta and the Disc COMMITs. Only those last Disc steps can fail after Engine has
+ * committed; the Disc rows then stay as they were and the next pass settles them on Engine's values. The meta
+ * (uuid, m.db mtime/size, the SONG fingerprint fp read before the Disc load, last_pass_at = now) lets the
+ * next pass skip when nothing changed; after a change during the pass the fingerprint is stored empty so the
+ * next pass cannot skip. */
+static ed_result write_pass(ed_pass *p, const ed_config *cfg, int newlib, const char *uuid, const char *dbp,
+                            int64_t dv0, size_t nw, const char *fp, ed_stats *stats){
+    ed_result r;
+    if(nw){
+        if(cfg->abort_fn && cfg->abort_fn(cfg->abort_ctx)){
+            fprintf(stderr, "enginedb: sync: aborted before the Engine write\n");
+            return ED_ABORTED;
+        }
+        r = ed_backup_ensure(cfg->card_root, uuid, cfg->abort_fn, cfg->abort_ctx);
+        if(r != ED_OK){ fprintf(stderr, "enginedb: sync: no Engine write without a backup (%s)\n", res_name(r)); return r; }
+        if(cfg->abort_fn && cfg->abort_fn(cfg->abort_ctx)){
+            fprintf(stderr, "enginedb: sync: aborted after the backup, before the Engine write\n");
+            return ED_ABORTED;
+        }
+    }
+#ifdef ED_TEST
+    if(ed_test_before_disc_commit) ed_test_before_disc_commit(p->disc);
+#endif
+    int rc = sqlite3_exec(p->disc, "BEGIN IMMEDIATE;", 0, 0, 0);
+    if(rc != SQLITE_OK) return sq_fail(p->disc, rc, "begin song.db write");
+    int n = 0, pulled = 0, won = 0, changed = 0;
+    char now[32], mt[48] = "", sz[32] = "";
+    snprintf(now, sizeof now, "%lld", (long long)cfg->now);
+    if(nw && (r = engine_update(p, dv0, &n)) != ED_OK) goto fail;
+    if((r = disc_rows(p, cfg, newlib, &pulled, &won, &changed)) != ED_OK) goto fail;
+    const char *kv[] = { "engine_uuid", uuid, "disc_fingerprint", changed ? "" : fp, "last_pass_at", now };
+    if((r = meta_write(p->disc, kv, 3)) != ED_OK) goto fail;
+    if(nw){
+        rc = sqlite3_exec(p->eng, "COMMIT;", 0, 0, 0);
+        if(rc != SQLITE_OK){ r = sq_fail(p->eng, rc, "commit Engine write"); goto fail; }
+        stats->written = n;
+    }
+    sqlite3_close(p->eng);
+    p->eng = NULL;
+    /* An unknown mtime is stored empty: the next pass then cannot skip. */
+    struct stat st;
+    if(stat(dbp, &st) == 0) fmt_stat(&st, mt, sizeof mt, sz, sizeof sz);
+    else fprintf(stderr, "enginedb: sync: stat %s: %s, the next pass runs in full\n", dbp, strerror(errno));
+    const char *kv2[] = { "engine_mtime", mt, "engine_size", sz };
+    if((r = meta_write(p->disc, kv2, 2)) != ED_OK) goto fail;
+    rc = sqlite3_exec(p->disc, "COMMIT;", 0, 0, 0);
+    if(rc != SQLITE_OK){ r = sq_fail(p->disc, rc, "commit song.db write"); goto fail; }
+    stats->pulled = pulled;
+    stats->engine_won = won;
+    return ED_OK;
+fail:
+    if(p->eng && !sqlite3_get_autocommit(p->eng)) sqlite3_exec(p->eng, "ROLLBACK;", 0, 0, 0);
+    if(!sqlite3_get_autocommit(p->disc)) sqlite3_exec(p->disc, "ROLLBACK;", 0, 0, 0);
+    if(stats->written) fprintf(stderr, "enginedb: sync: Engine written, song.db not: the next pass settles on Engine's values\n");
     return r;
 }
 
@@ -803,12 +837,8 @@ static ed_result sync_pass(const ed_config *cfg, ed_stats *stats, ed_pass *p){
     int newlib = m.uuid[0] && strcmp(m.uuid, uuid) != 0;
     if(newlib) fprintf(stderr, "enginedb: sync: Engine library changed from %s to %s, Disc ratings it lacks stay pending\n", m.uuid, uuid);
     stats->unmatched = match_rows(p);
-    if(decide(p, newlib) && (r = engine_write(p, cfg, uuid, dv0, stats)) != ED_OK) return r;
-    sqlite3_close(p->eng);
-    p->eng = NULL;
-    if(stat(dbp, &st) != 0){ fprintf(stderr, "enginedb: sync: stat %s: %s\n", dbp, strerror(errno)); return ED_ERROR; }
-    fmt_stat(&st, mt, sizeof mt, sz, sizeof sz);
-    return disc_write(p, cfg, newlib, uuid, mt, sz, m.fp_now, stats);
+    size_t nw = decide(p, newlib);
+    return write_pass(p, cfg, newlib, uuid, dbp, dv0, nw, m.fp_now, stats);
 }
 
 static void close_db(sqlite3 *db){
