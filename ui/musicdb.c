@@ -4,6 +4,7 @@
 #include "musicdb.h"
 #include "sqlite3.h"
 #include "library.h"
+#include "enginedb.h"
 #include <stdint.h>
 #define JSMN_HEADER      /* declarations only; the implementation lives in ipc.c */
 #include "jsmn.h"
@@ -120,6 +121,9 @@ static sqlite3 *db(void){
             rc=sqlite3_exec(tmp, "CREATE TABLE IF NOT EXISTS DISKOS_META(K TEXT PRIMARY KEY, V INTEGER NOT NULL);", 0, 0, 0);
             busy |= rc==SQLITE_BUSY || rc==SQLITE_LOCKED;
             rc=sqlite3_exec(tmp, "CREATE TABLE IF NOT EXISTS DISKOS_PL_EXPORT(PID INTEGER PRIMARY KEY, UID INTEGER NOT NULL);", 0, 0, 0);
+            busy |= rc==SQLITE_BUSY || rc==SQLITE_LOCKED;
+            /* diskOS-owned star ratings + Engine library identity (see enginedb.h) */
+            rc=sqlite3_exec(tmp, ED_DISC_DDL, 0, 0, 0);
             busy |= rc==SQLITE_BUSY || rc==SQLITE_LOCKED;
             if(busy) sqlite3_close(tmp);   /* retry schema setup after the lock clears */
             else g_db = tmp;
@@ -1840,6 +1844,16 @@ int mdb_record_play(const char *path){
     sqlite3_bind_int64(st, 2, (sqlite3_int64)time(NULL));
     int rc=sqlite3_step(st); sqlite3_finalize(st);
     return rc==SQLITE_DONE;
+}
+/* Star rating 0..5 for a song path (0 = unrated), -1 on error. */
+int mdb_rating_get(const char *path){
+    sqlite3 *d = db(); if(!d) return -1;
+    return ed_rating_get(d, path);
+}
+/* Set the rating (marks it pending for the Engine sync); 1 = stored, 0 = failed. */
+int mdb_rating_set(const char *path, int stars){
+    sqlite3 *d = db(); if(!d) return 0;
+    return ed_rating_set(d, path, stars, (int64_t)time(NULL));
 }
 /* Fill `out` with songs from PLAY_STATS joined to SONG, ordered by plays (by_recent=0) or by
  * last-played time (by_recent=1). Playback is by SONG.ID, same as favourites. Returns count. */

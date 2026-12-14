@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <sys/wait.h>
 #include "enginedb.h"
+#include "sqlite3.h"
 
 #define CHECK(cond, msg) do{ if(!(cond)){ fprintf(stderr, "    assert failed: %s (%s:%d)\n", msg, __FILE__, __LINE__); _exit(1); } }while(0)
 
@@ -112,6 +113,67 @@ static void c_merge(void){
     CASE_DONE();
 }
 
+/* ---- Disc-side ratings table ---- */
+static sqlite3 *disc_open(void){
+    sqlite3 *d = NULL;
+    if(sqlite3_open(":memory:", &d) != SQLITE_OK) return NULL;
+    if(sqlite3_exec(d, ED_DISC_DDL, 0, 0, 0) != SQLITE_OK){ sqlite3_close(d); return NULL; }
+    return d;
+}
+static int disc_int(sqlite3 *d, const char *sql, int null_val){
+    sqlite3_stmt *st; int v = -999;
+    if(sqlite3_prepare_v2(d, sql, -1, &st, NULL) != SQLITE_OK) return v;
+    if(sqlite3_step(st) == SQLITE_ROW) v = sqlite3_column_type(st, 0) == SQLITE_NULL ? null_val : sqlite3_column_int(st, 0);
+    sqlite3_finalize(st); return v;
+}
+
+static void c_disc_set_get_roundtrip(void){
+    sqlite3 *d = disc_open(); CHECK(d, "open");
+    CHECK(ed_rating_set(d, "/tmp/sdcard/a.mp3", 4, 1000) == 1, "set");
+    CHECK(ed_rating_get(d, "/tmp/sdcard/a.mp3") == 4, "get");
+    CHECK(disc_int(d, "SELECT PENDING FROM DISKOS_RATINGS", -1) == 1, "pending");
+    CHECK(disc_int(d, "SELECT BASE FROM DISKOS_RATINGS", -1) == -1, "base null");
+    CHECK(disc_int(d, "SELECT UPDATED_AT FROM DISKOS_RATINGS", -1) == 1000, "updated_at");
+    sqlite3_close(d); CASE_DONE();
+}
+static void c_disc_set_keeps_base(void){
+    sqlite3 *d = disc_open(); CHECK(d, "open");
+    CHECK(sqlite3_exec(d, "INSERT INTO DISKOS_RATINGS(PATH,STARS,BASE,PENDING,UPDATED_AT) VALUES('p',3,5,0,1)", 0,0,0) == SQLITE_OK, "seed");
+    CHECK(ed_rating_set(d, "p", 2, 50) == 1, "set");
+    CHECK(disc_int(d, "SELECT BASE FROM DISKOS_RATINGS", -1) == 5, "base kept");
+    CHECK(disc_int(d, "SELECT STARS FROM DISKOS_RATINGS", -1) == 2, "stars");
+    CHECK(disc_int(d, "SELECT PENDING FROM DISKOS_RATINGS", -1) == 1, "pending");
+    CHECK(disc_int(d, "SELECT UPDATED_AT FROM DISKOS_RATINGS", -1) == 50, "updated_at");
+    sqlite3_close(d); CASE_DONE();
+}
+static void c_disc_set_rejects_out_of_range(void){
+    sqlite3 *d = disc_open(); CHECK(d, "open");
+    CHECK(ed_rating_set(d, "p", 6, 1) == 0, "6 rejected");
+    CHECK(ed_rating_set(d, "p", -1, 1) == 0, "-1 rejected");
+    CHECK(ed_rating_set(d, NULL, 3, 1) == 0, "NULL path rejected");
+    CHECK(ed_rating_set(NULL, "p", 3, 1) == 0, "NULL db rejected");
+    CHECK(disc_int(d, "SELECT COUNT(*) FROM DISKOS_RATINGS", -1) == 0, "no row written");
+    sqlite3_close(d); CASE_DONE();
+}
+static void c_disc_get_missing_is_0(void){
+    sqlite3 *d = disc_open(); CHECK(d, "open");
+    CHECK(ed_rating_get(d, "nope") == 0, "missing is 0");
+    CHECK(ed_rating_get(NULL, "nope") == -1, "NULL db is -1");
+    sqlite3_close(d); CASE_DONE();
+}
+static void c_disc_get_error_is_minus1(void){
+    sqlite3 *d = NULL; CHECK(sqlite3_open(":memory:", &d) == SQLITE_OK, "open");
+    CHECK(ed_rating_get(d, "p") == -1, "no table is -1");
+    CHECK(ed_rating_set(d, "p", 1, 1) == 0, "no table set is 0");
+    sqlite3_close(d); CASE_DONE();
+}
+static void c_disc_ddl_idempotent(void){
+    sqlite3 *d = disc_open(); CHECK(d, "open");
+    CHECK(sqlite3_exec(d, ED_DISC_DDL, 0, 0, 0) == SQLITE_OK, "second run");
+    CHECK(sqlite3_exec(d, "INSERT INTO DISKOS_ENGINE_META(K,V) VALUES('engine_uuid','x')", 0,0,0) == SQLITE_OK, "meta table usable");
+    sqlite3_close(d); CASE_DONE();
+}
+
 int main(void){
     struct { const char *name; void (*fn)(void); } cases[] = {
         {"fold_basic",         c_fold_basic},
@@ -120,6 +182,12 @@ int main(void){
         {"resolve_path",       c_resolve},
         {"schema_and_stars",   c_schema_and_stars},
         {"merge_rule",         c_merge},
+        {"disc_set_get_roundtrip", c_disc_set_get_roundtrip},
+        {"disc_set_keeps_base",    c_disc_set_keeps_base},
+        {"disc_set_rejects_6",     c_disc_set_rejects_out_of_range},
+        {"disc_get_missing_is_0",  c_disc_get_missing_is_0},
+        {"disc_get_error_is_minus1", c_disc_get_error_is_minus1},
+        {"disc_ddl_idempotent",    c_disc_ddl_idempotent},
     };
     int pass = 0, total = sizeof cases / sizeof cases[0];
     for(int i = 0; i < total; i++){

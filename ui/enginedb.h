@@ -7,6 +7,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "sqlite3.h"
 
 #define ED_CARD_ROOT "/tmp/sdcard"
 #define ED_PATH_MAX  1024
@@ -31,5 +32,18 @@ typedef enum { ED_TAKE_ENGINE = 0, ED_WRITE_DISC = 1 } ed_decision;
 
 /* Merge rule for one track. base == -1 means NULL (never synced). */
 ed_decision ed_merge(int pending, int base, int disc_stars, int engine_stars);
+
+/* Disc side (song.db): DISKOS_RATINGS holds the rating per song path (BASE is the Engine rating, in
+ * stars, last seen in sync; NULL = never synced; PENDING = changed on the Disc, not yet written to
+ * Engine). DISKOS_ENGINE_META holds the Engine library identity (engine_uuid, engine_mtime,
+ * engine_size). One string with both CREATE TABLE IF NOT EXISTS statements, for sqlite3_exec. */
+extern const char ED_DISC_DDL[];
+
+/* Stars 0..5 for path; 0 when there is no row; -1 on error. */
+int ed_rating_get(sqlite3 *disc, const char *path);
+
+/* Upsert STARS, set PENDING=1 and UPDATED_AT=now; BASE is NULL on insert, unchanged on update.
+ * 1 on success, 0 on error or stars outside 0..5. */
+int ed_rating_set(sqlite3 *disc, const char *path, int stars, int64_t now);
 
 #endif

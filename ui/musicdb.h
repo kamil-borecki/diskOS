@@ -217,6 +217,8 @@ int  mdb_favorite_ids(int *song_ids, int *love_ids, int cap);   /* Cast: stock-o
 int  mdb_favorite_count(void);                                   /* MY_LOVE music rows (may exceed SONG); -1 = error */
 int  mdb_love_path(int love_id, char *out, int cap);              /* MY_LOVE.PATH for a MY_LOVE.ID; 1 = found */
 int mdb_record_play(const char *path);            /* bump PLAY_STATS; 0 = failed, retry */
+int mdb_rating_get(const char *path);              /* stars 0..5 (0 = unrated), -1 = error */
+int mdb_rating_set(const char *path, int stars);   /* store + mark pending for Engine sync; 0 = failed */
 int  mdb_stats_count(int by_recent);
 int  mdb_mostplayed(mdb_song_t *out, int cap);     /* songs by play count desc */
 int  mdb_recent(mdb_song_t *out, int cap);         /* songs by last-played desc */

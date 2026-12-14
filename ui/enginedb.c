@@ -89,3 +89,34 @@ ed_decision ed_merge(int pending, int base, int disc_stars, int engine_stars){
     if(base == -1) return engine_stars == 0 ? ED_WRITE_DISC : ED_TAKE_ENGINE;
     return engine_stars == base ? ED_WRITE_DISC : ED_TAKE_ENGINE;
 }
+
+const char ED_DISC_DDL[] =
+    "CREATE TABLE IF NOT EXISTS DISKOS_RATINGS(PATH TEXT PRIMARY KEY, STARS INTEGER NOT NULL, "
+    "BASE INTEGER, PENDING INTEGER NOT NULL DEFAULT 0, UPDATED_AT INTEGER NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS DISKOS_ENGINE_META(K TEXT PRIMARY KEY, V TEXT NOT NULL);";
+
+int ed_rating_get(sqlite3 *disc, const char *path){
+    if(!disc || !path) return -1;
+    sqlite3_stmt *st;
+    if(sqlite3_prepare_v2(disc, "SELECT STARS FROM DISKOS_RATINGS WHERE PATH=?1;", -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_text(st, 1, path, -1, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(st), stars = -1;
+    if(rc == SQLITE_ROW) stars = sqlite3_column_int(st, 0);
+    else if(rc == SQLITE_DONE) stars = 0;
+    sqlite3_finalize(st);
+    return stars;
+}
+
+int ed_rating_set(sqlite3 *disc, const char *path, int stars, int64_t now){
+    if(!disc || !path || stars < 0 || stars > 5) return 0;
+    sqlite3_stmt *st;
+    if(sqlite3_prepare_v2(disc,
+        "INSERT INTO DISKOS_RATINGS(PATH,STARS,BASE,PENDING,UPDATED_AT) VALUES(?1,?2,NULL,1,?3) "
+        "ON CONFLICT(PATH) DO UPDATE SET STARS=?2, PENDING=1, UPDATED_AT=?3;", -1, &st, NULL) != SQLITE_OK) return 0;
+    sqlite3_bind_text(st, 1, path, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(st, 2, stars);
+    sqlite3_bind_int64(st, 3, (sqlite3_int64)now);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE;
+}
