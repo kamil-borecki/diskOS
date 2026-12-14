@@ -220,6 +220,7 @@ static void rate_open(void){
     for(int i = 0; i < 5; i++){
         lv_obj_t *b = lv_button_create(row);
         lv_obj_remove_style_all(b);
+        kit_isolate(b);   /* a label-less filled button would classify as KIT_POPUP and be restyled as a window: the kit leaves it and its star alone */
         lv_obj_set_size(b, 48, 48);
         lv_obj_remove_flag(b, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_set_style_radius(b, 12, 0);
