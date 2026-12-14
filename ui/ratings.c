@@ -25,8 +25,9 @@
 
 static const char MSG_UNSUPPORTED[] = "Engine library not supported - ratings kept on the Disc";
 static const char MSG_NO_SPACE[]    = "No space for the Engine backup - ratings kept on the Disc";
+static const char MSG_SYNC_FAILED[] = "Couldn't sync ratings with Engine - ratings kept on the Disc";
 
-enum { TOAST_NONE = -1, TOAST_UNSUPPORTED = 0, TOAST_NO_SPACE = 1, TOAST_KINDS = 2 };
+enum { TOAST_NONE = -1, TOAST_UNSUPPORTED = 0, TOAST_NO_SPACE = 1, TOAST_SYNC_FAILED = 2, TOAST_KINDS = 3 };
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv;                 /* CLOCK_MONOTONIC, set up in ratings_init */
@@ -67,7 +68,7 @@ static void toast_post(int kind){
 /* One pass. Returns without touching g_mu. Worker thread only. */
 static void run_pass(void){
     if(scanner_active()){
-        /* The scan's commit reaches library_poll_changes(), whose hook requests a new sync. */
+        /* scanner_poll() in main.c requests a new sync once the scan finishes, whatever its outcome. */
         fprintf(stderr, "ratings: pass deferred, scan running\n");
         return;
     }
@@ -96,9 +97,12 @@ static void run_pass(void){
         pthread_mutex_unlock(&g_mu);
         ui_notify(UI_WAKE_RATINGS);   /* outside g_mu */
     }
-    /* ED_BUSY and ED_ERROR may follow an Engine commit: nothing to undo, the next request retries. */
+    /* ED_BUSY and ED_ERROR follow an Engine commit only when song.db's commit then failed (enginedb.h): nothing
+     * to undo, the next request retries. BUSY and ABORTED are passing states and get no toast; an error or a
+     * failed backup will likely repeat, so it is shown once per card session. */
     if(r == ED_UNSUPPORTED) toast_post(TOAST_UNSUPPORTED);
     else if(r == ED_NO_SPACE) toast_post(TOAST_NO_SPACE);
+    else if(r == ED_ERROR || r == ED_BACKUP_FAILED) toast_post(TOAST_SYNC_FAILED);
 }
 
 static void *worker(void *arg){
@@ -158,6 +162,7 @@ void ratings_poll_ui(void){
     if(changed) npmenu_rating_changed();
     if(kind == TOAST_UNSUPPORTED) ui_toast(tr(MSG_UNSUPPORTED));
     else if(kind == TOAST_NO_SPACE) ui_toast(tr(MSG_NO_SPACE));
+    else if(kind == TOAST_SYNC_FAILED) ui_toast(tr(MSG_SYNC_FAILED));
 }
 
 int ratings_get(const char *path){ return mdb_rating_get(path); }
