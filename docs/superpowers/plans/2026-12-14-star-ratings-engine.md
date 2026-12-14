@@ -281,9 +281,12 @@ git commit -m "enginedb: path folding, resolution, schema gate and merge rule"
 - [ ] **Step 5 (Kamil, on the Mac): device build.** `cd ui && docker build -t diskos-ui-builder . && docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/src" diskos-ui-builder`. Expected: `ui/mq_ui` is produced.
 - [ ] **Step 6 (Kamil): deploy and check** with `docs/DEV_WORKFLOW.md` (Debug Mode, SSH, hot-reload). Before the first rating, copy the card's `Engine Library` folder to the Mac. Checklist:
   1. After start, songs rated on the Mixstream show their stars in Options › Rating.
-  2. Rate a song → toast. Within ~5 s, `/tmp/sdcard/Engine Library/Database2/diskOS/m.db.<uuid>.bak` exists. The log shows `enginedb: ... written=1`.
+  2. Rate a song → toast. About 2 s later the first backup starts. For a ~341 MB library it takes a while: note how long, from the first `m.db.<uuid>.bak.part` to `/tmp/sdcard/Engine Library/Database2/diskOS/m.db.<uuid>.bak`. The log (`/usr/data/diskos_boot.log` when relaunched as in `docs/DEV_WORKFLOW.md`) then shows `enginedb: sync ok: pulled N, written 1, engine won N, unmatched N`.
   3. USB Storage → Mixstream → the song shows the new stars.
   4. Change a rating on the Mixstream → back to the Disc → the Disc shows it.
   5. Start USB Storage during the first backup → the export is not blocked for more than a few seconds; no `.part` is left; the backup completes later.
   6. The toast `ratings_toast_once_per_card`: with the card nearly full, the space toast appears once, not on every wake.
   7. A CUE track and AirPlay Receiving show the dimmed row with the right toast.
+  8. Keep a FLAC playing while the first backup runs (item 2) and listen for dropouts.
+  9. Start Library Rescan while a pass runs (easiest during the first backup, so the scan is still running when the pass reaches its write step). Expect `enginedb: sync: begin song.db write: database is locked` and `enginedb: sync busy: pulled 0, written 0, ...` in the log, no change to `m.db` (same mtime and size), and a `sync ok` pass after the scan finishes.
+  10. Rate several times quickly while a pass commits. Each rating either saves (its toast) or shows "Couldn't save the rating"; the Rating row never shows a value you did not set, and after the next pass Engine holds the last saved one.
