@@ -236,3 +236,567 @@ ed_result ed_backup_ensure(const char *card_root, const char *uuid, ed_abort_fn 
     fsync_dir(dir);
     return ED_OK;
 }
+
+/* ---- sync pass ---- */
+#ifdef ED_TEST
+void (*ed_test_before_disc_commit)(sqlite3 *disc);
+#endif
+
+#define ED_BUSY_MS 2000
+#define ED_UUID_MAX 128
+
+enum { ACT_NONE = 0, ACT_SYNC, ACT_PULL, ACT_WON, ACT_INSERT };
+
+typedef struct {        /* an Engine Track row whose path resolves onto the card */
+    int64_t id, bytes, raw;   /* raw = rating as stored */
+    char *path, *name;        /* resolved card path; file name for the fallback */
+    int disc;                 /* index into the Disc rows; -1 unmatched, -2 ambiguous (no fallback) */
+    int fb;                   /* matched by the name+size fallback */
+    int target;               /* Engine rating to write, -1 = none */
+    int fin;                  /* Engine stars once the pass has committed */
+    int act;                  /* what the Disc transaction does for this row */
+} ed_erow;
+
+typedef struct {        /* a Disc song path (SONG.PATH) with its DISKOS_RATINGS row as read, if any */
+    char *path;
+    const char *bn;           /* basename, inside path */
+    int claims, fbclaims;     /* Engine rows matched by path / by the fallback */
+    int has, stars, base, pending;   /* base -1 = NULL */
+    int64_t upd;
+} ed_drow;
+
+typedef struct { char *path; int stars, base, pending; int64_t upd; } ed_rrow;
+
+typedef struct {
+    sqlite3 *disc, *eng;
+    ed_erow *er; size_t ne;
+    ed_drow *dr; size_t nd;
+    ed_drow **byname;
+    ed_rrow *rr; size_t nr;
+} ed_pass;
+
+static const char *res_name(ed_result r){
+    static const char *const n[] = { "ok", "no library", "unchanged", "unsupported", "no space",
+                                     "backup failed", "busy", "aborted", "error" };
+    return (unsigned)r < sizeof n / sizeof n[0] ? n[r] : "?";
+}
+
+/* Log an SQLite failure; BUSY and LOCKED mean "retry later", anything else is an error. */
+static ed_result sq_fail(sqlite3 *db, int rc, const char *what){
+    fprintf(stderr, "enginedb: sync: %s: %s\n", what, db ? sqlite3_errmsg(db) : sqlite3_errstr(rc));
+    rc &= 0xff;
+    return rc == SQLITE_BUSY || rc == SQLITE_LOCKED ? ED_BUSY : ED_ERROR;
+}
+
+static ed_result oom(void){ fprintf(stderr, "enginedb: sync: out of memory\n"); return ED_ERROR; }
+
+static int grow(void **p, size_t *cap, size_t need, size_t sz){
+    if(need <= *cap) return 1;
+    size_t nc = *cap ? *cap * 2 : 256;
+    while(nc < need) nc *= 2;
+    void *q = realloc(*p, nc * sz);
+    if(!q) return 0;
+    *p = q; *cap = nc;
+    return 1;
+}
+
+/* 1 if s starts with prefix, folded as in ed_fold_cmp. */
+static int fold_prefix(const char *s, const char *prefix){
+    const unsigned char *p = (const unsigned char *)s, *q = (const unsigned char *)prefix;
+    while(*q){
+        if(!*p || fold(dec(&p)) != fold(dec(&q))) return 0;
+    }
+    return 1;
+}
+
+static void fmt_stat(const struct stat *st, char *mt, size_t mcap, char *sz, size_t scap){
+    snprintf(mt, mcap, "%lld.%09ld", (long long)st->st_mtim.tv_sec, (long)st->st_mtim.tv_nsec);
+    snprintf(sz, scap, "%lld", (long long)st->st_size);
+}
+
+static ed_result open_disc(const char *path, sqlite3 **out){
+    sqlite3 *d = NULL;
+    int rc = sqlite3_open_v2(path, &d, SQLITE_OPEN_READWRITE, NULL);
+    if(rc != SQLITE_OK){ ed_result r = sq_fail(d, rc, "open song.db"); sqlite3_close(d); return r; }
+    sqlite3_busy_timeout(d, ED_BUSY_MS);
+    rc = sqlite3_exec(d, ED_DISC_DDL, 0, 0, 0);
+    if(rc != SQLITE_OK){ ed_result r = sq_fail(d, rc, "song.db tables"); sqlite3_close(d); return r; }
+    *out = d;
+    return ED_OK;
+}
+
+typedef struct { char uuid[ED_UUID_MAX], mtime[48], size[32]; int pending; } ed_meta;
+
+static ed_result read_meta(sqlite3 *d, ed_meta *m){
+    memset(m, 0, sizeof *m);
+    sqlite3_stmt *st;
+    int rc = sqlite3_prepare_v2(d, "SELECT K, V FROM DISKOS_ENGINE_META;", -1, &st, NULL);
+    if(rc != SQLITE_OK) return sq_fail(d, rc, "read DISKOS_ENGINE_META");
+    while((rc = sqlite3_step(st)) == SQLITE_ROW){
+        const char *k = (const char *)sqlite3_column_text(st, 0), *v = (const char *)sqlite3_column_text(st, 1);
+        if(!k || !v) continue;
+        if(!strcmp(k, "engine_uuid")) snprintf(m->uuid, sizeof m->uuid, "%s", v);
+        else if(!strcmp(k, "engine_mtime")) snprintf(m->mtime, sizeof m->mtime, "%s", v);
+        else if(!strcmp(k, "engine_size")) snprintf(m->size, sizeof m->size, "%s", v);
+    }
+    if(rc != SQLITE_DONE){ ed_result r = sq_fail(d, rc, "read DISKOS_ENGINE_META"); sqlite3_finalize(st); return r; }
+    sqlite3_finalize(st);
+    rc = sqlite3_prepare_v2(d, "SELECT EXISTS(SELECT 1 FROM DISKOS_RATINGS WHERE PENDING=1);", -1, &st, NULL);
+    if(rc != SQLITE_OK) return sq_fail(d, rc, "read DISKOS_RATINGS");
+    rc = sqlite3_step(st);
+    if(rc != SQLITE_ROW){ ed_result r = sq_fail(d, rc, "read DISKOS_RATINGS"); sqlite3_finalize(st); return r; }
+    m->pending = sqlite3_column_int(st, 0);
+    sqlite3_finalize(st);
+    return ED_OK;
+}
+
+/* Before SQLite touches m.db: it must be an SQLite 3 file in rollback-journal mode (header bytes 18 and 19
+ * both 1) with no m.db-wal beside it. SQLite opens any existing -wal, even an empty one, runs in WAL mode
+ * and checkpoints on close; a WAL-mode file would get a -wal and -shm created. Both are writes we never
+ * asked for, so neither case gets as far as sqlite3_open. Plain read(2), no lock held by this process yet. */
+static ed_result engine_precheck(const char *dbp, const char *walp){
+    struct stat st;
+    if(stat(walp, &st) == 0){
+        fprintf(stderr, "enginedb: sync refused: %s exists (%lld bytes), write-ahead logs are not supported\n",
+                walp, (long long)st.st_size);
+        return ED_UNSUPPORTED;
+    }
+    if(errno != ENOENT){ fprintf(stderr, "enginedb: sync: stat %s: %s\n", walp, strerror(errno)); return ED_ERROR; }
+    int fd = open(dbp, O_RDONLY);
+    if(fd < 0){ fprintf(stderr, "enginedb: sync: open %s: %s\n", dbp, strerror(errno)); return ED_ERROR; }
+    unsigned char h[100];
+    ssize_t n = pread(fd, h, sizeof h, 0);
+    int err = errno;
+    close(fd);
+    if(n < 0){ fprintf(stderr, "enginedb: sync: read %s: %s\n", dbp, strerror(err)); return ED_ERROR; }
+    if(n < (ssize_t)sizeof h || memcmp(h, "SQLite format 3", 16) != 0){
+        fprintf(stderr, "enginedb: sync: %s is not an SQLite 3 database\n", dbp);
+        return ED_ERROR;
+    }
+    if(h[18] != 1 || h[19] != 1){
+        fprintf(stderr, "enginedb: sync refused: Engine library is not in rollback-journal mode (header %d/%d)\n", h[18], h[19]);
+        return ED_UNSUPPORTED;
+    }
+    return ED_OK;
+}
+
+/* sql is a PRAGMA table_info. 1 when every name in cols is a column, 0 when one is missing (*missing names
+ * it), -1 on an SQLite error (*rc holds it). */
+static int has_cols(sqlite3 *db, const char *sql, const char *const *cols, int n, const char **missing, int *rc){
+    sqlite3_stmt *st;
+    unsigned seen = 0;
+    *rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
+    if(*rc != SQLITE_OK) return -1;
+    while((*rc = sqlite3_step(st)) == SQLITE_ROW){
+        const char *name = (const char *)sqlite3_column_text(st, 1);
+        for(int i = 0; name && i < n; i++) if(!sqlite3_stricmp(name, cols[i])) seen |= 1u << i;
+    }
+    sqlite3_finalize(st);
+    if(*rc != SQLITE_DONE) return -1;
+    for(int i = 0; i < n; i++) if(!(seen & (1u << i))){ *missing = cols[i]; return 0; }
+    return 1;
+}
+
+/* The schema gate: Information has exactly one row with a supported version and a usable uuid, and Track
+ * has every column the pass reads or writes. */
+static ed_result engine_gate(sqlite3 *eng, char *uuid, size_t cap){
+    static const char *const icols[] = { "uuid", "schemaVersionMajor", "schemaVersionMinor", "schemaVersionPatch" };
+    static const char *const tcols[] = { "id", "path", "filename", "fileBytes", "rating" };
+    const char *miss = NULL;
+    int rc, h = has_cols(eng, "PRAGMA table_info(Information);", icols, 4, &miss, &rc);
+    if(h < 0) return sq_fail(eng, rc, "read Engine Information");
+    if(!h){ fprintf(stderr, "enginedb: sync refused: Engine Information has no %s column\n", miss); return ED_UNSUPPORTED; }
+    sqlite3_stmt *st;
+    rc = sqlite3_prepare_v2(eng, "SELECT uuid, schemaVersionMajor, schemaVersionMinor, schemaVersionPatch FROM Information;", -1, &st, NULL);
+    if(rc != SQLITE_OK) return sq_fail(eng, rc, "read Engine Information");
+    int rows = 0, maj = -1, min = -1, pat = -1, uuid_ok = 0;
+    while((rc = sqlite3_step(st)) == SQLITE_ROW){
+        if(++rows > 1) continue;
+        const char *u = (const char *)sqlite3_column_text(st, 0);
+        size_t ul = u ? strlen(u) : 0;
+        uuid_ok = ul > 0 && ul < cap && (int)ul == sqlite3_column_bytes(st, 0) && !strchr(u, '/');
+        if(uuid_ok) memcpy(uuid, u, ul + 1);
+        maj = sqlite3_column_int(st, 1); min = sqlite3_column_int(st, 2); pat = sqlite3_column_int(st, 3);
+    }
+    if(rc != SQLITE_DONE){ ed_result r = sq_fail(eng, rc, "read Engine Information"); sqlite3_finalize(st); return r; }
+    sqlite3_finalize(st);
+    if(rows != 1){ fprintf(stderr, "enginedb: sync refused: Engine Information has %d rows\n", rows); return ED_UNSUPPORTED; }
+    if(!ed_schema_supported(maj, min, pat)){
+        fprintf(stderr, "enginedb: sync refused: Engine schema %d.%d.%d is not supported\n", maj, min, pat);
+        return ED_UNSUPPORTED;
+    }
+    if(!uuid_ok){ fprintf(stderr, "enginedb: sync refused: Engine library uuid missing or unusable\n"); return ED_UNSUPPORTED; }
+    h = has_cols(eng, "PRAGMA table_info(Track);", tcols, 5, &miss, &rc);
+    if(h < 0) return sq_fail(eng, rc, "read Engine Track columns");
+    if(!h){ fprintf(stderr, "enginedb: sync refused: Engine Track has no %s column\n", miss); return ED_UNSUPPORTED; }
+    return ED_OK;
+}
+
+static int data_version(sqlite3 *db, int64_t *out){
+    sqlite3_stmt *st;
+    int rc = sqlite3_prepare_v2(db, "PRAGMA data_version;", -1, &st, NULL);
+    if(rc != SQLITE_OK) return rc;
+    rc = sqlite3_step(st);
+    if(rc == SQLITE_ROW){ *out = sqlite3_column_int64(st, 0); rc = SQLITE_OK; }
+    sqlite3_finalize(st);
+    return rc;
+}
+
+/* Track rows whose path resolves onto the card; NULL (streaming) and malformed paths are skipped. */
+static ed_result load_engine(ed_pass *p, const char *root){
+    sqlite3_stmt *st;
+    size_t cap = 0;
+    int rc = sqlite3_prepare_v2(p->eng, "SELECT id, path, filename, fileBytes, rating FROM Track;", -1, &st, NULL);
+    if(rc != SQLITE_OK) return sq_fail(p->eng, rc, "read Engine Track");
+    char buf[ED_PATH_MAX];
+    while((rc = sqlite3_step(st)) == SQLITE_ROW){
+        if(ed_resolve_path((const char *)sqlite3_column_text(st, 1), root, buf, sizeof buf) != 0) continue;
+        if(!grow((void **)&p->er, &cap, p->ne + 1, sizeof *p->er)){ sqlite3_finalize(st); return oom(); }
+        const char *fn = (const char *)sqlite3_column_text(st, 2);
+        if(!fn || !*fn || strchr(fn, '/')) fn = strrchr(buf, '/') + 1;
+        ed_erow *e = &p->er[p->ne];
+        memset(e, 0, sizeof *e);
+        e->path = strdup(buf);
+        e->name = strdup(fn);
+        if(!e->path || !e->name){ free(e->path); free(e->name); sqlite3_finalize(st); return oom(); }
+        e->id = sqlite3_column_int64(st, 0);
+        e->bytes = sqlite3_column_int64(st, 3);
+        e->raw = sqlite3_column_int64(st, 4);
+        e->disc = -1; e->target = -1;
+        p->ne++;
+    }
+    if(rc != SQLITE_DONE){ ed_result r = sq_fail(p->eng, rc, "read Engine Track"); sqlite3_finalize(st); return r; }
+    sqlite3_finalize(st);
+    return ED_OK;
+}
+
+static int cmp_rrow(const void *a, const void *b){ return strcmp(((const ed_rrow *)a)->path, ((const ed_rrow *)b)->path); }
+static int cmp_rkey(const void *k, const void *b){ return strcmp((const char *)k, ((const ed_rrow *)b)->path); }
+static int cmp_dpath(const void *a, const void *b){ return ed_fold_cmp(((const ed_drow *)a)->path, ((const ed_drow *)b)->path); }
+static int cmp_dname(const void *a, const void *b){ return ed_fold_cmp((*(ed_drow *const *)a)->bn, (*(ed_drow *const *)b)->bn); }
+
+/* DISKOS_RATINGS, then the Disc's own song paths (plain files only, nothing under <card>/Engine Library/),
+ * each with its ratings row; sorted by folded path, plus an index by folded basename. */
+static ed_result load_disc(ed_pass *p, const char *engine_dir){
+    sqlite3_stmt *st;
+    size_t cap = 0;
+    int rc = sqlite3_prepare_v2(p->disc, "SELECT PATH, STARS, BASE, PENDING, UPDATED_AT FROM DISKOS_RATINGS;", -1, &st, NULL);
+    if(rc != SQLITE_OK) return sq_fail(p->disc, rc, "read DISKOS_RATINGS");
+    while((rc = sqlite3_step(st)) == SQLITE_ROW){
+        const char *path = (const char *)sqlite3_column_text(st, 0);
+        if(!path) continue;
+        if(!grow((void **)&p->rr, &cap, p->nr + 1, sizeof *p->rr)){ sqlite3_finalize(st); return oom(); }
+        ed_rrow *r = &p->rr[p->nr];
+        if(!(r->path = strdup(path))){ sqlite3_finalize(st); return oom(); }
+        r->stars = sqlite3_column_int(st, 1);
+        r->base = sqlite3_column_type(st, 2) == SQLITE_NULL ? -1 : sqlite3_column_int(st, 2);
+        r->pending = sqlite3_column_int(st, 3);
+        r->upd = sqlite3_column_int64(st, 4);
+        p->nr++;
+    }
+    if(rc != SQLITE_DONE){ ed_result r = sq_fail(p->disc, rc, "read DISKOS_RATINGS"); sqlite3_finalize(st); return r; }
+    sqlite3_finalize(st);
+    if(p->nr) qsort(p->rr, p->nr, sizeof *p->rr, cmp_rrow);
+
+    cap = 0;
+    rc = sqlite3_prepare_v2(p->disc, "SELECT DISTINCT PATH FROM SONG WHERE IFNULL(IS_CUE,0)=0 AND IFNULL(IS_ISO,0)=0;", -1, &st, NULL);
+    if(rc != SQLITE_OK) return sq_fail(p->disc, rc, "read SONG");
+    while((rc = sqlite3_step(st)) == SQLITE_ROW){
+        const char *path = (const char *)sqlite3_column_text(st, 0);
+        if(!path || fold_prefix(path, engine_dir)) continue;
+        if(!grow((void **)&p->dr, &cap, p->nd + 1, sizeof *p->dr)){ sqlite3_finalize(st); return oom(); }
+        ed_drow *d = &p->dr[p->nd];
+        memset(d, 0, sizeof *d);
+        if(!(d->path = strdup(path))){ sqlite3_finalize(st); return oom(); }
+        const char *sl = strrchr(d->path, '/');
+        d->bn = sl ? sl + 1 : d->path;
+        d->base = -1;
+        const ed_rrow *r = p->nr ? bsearch(d->path, p->rr, p->nr, sizeof *p->rr, cmp_rkey) : NULL;
+        if(r){ d->has = 1; d->stars = r->stars; d->base = r->base; d->pending = r->pending; d->upd = r->upd; }
+        p->nd++;
+    }
+    if(rc != SQLITE_DONE){ ed_result r = sq_fail(p->disc, rc, "read SONG"); sqlite3_finalize(st); return r; }
+    sqlite3_finalize(st);
+    if(!p->nd) return ED_OK;
+    qsort(p->dr, p->nd, sizeof *p->dr, cmp_dpath);
+    if(!(p->byname = malloc(p->nd * sizeof *p->byname))) return oom();
+    for(size_t i = 0; i < p->nd; i++) p->byname[i] = &p->dr[i];
+    qsort(p->byname, p->nd, sizeof *p->byname, cmp_dname);
+    return ED_OK;
+}
+
+static size_t lb_path(const ed_drow *d, size_t n, const char *key){
+    size_t lo = 0, hi = n;
+    while(lo < hi){ size_t m = lo + (hi - lo) / 2; if(ed_fold_cmp(d[m].path, key) < 0) lo = m + 1; else hi = m; }
+    return lo;
+}
+static size_t lb_name(ed_drow *const *d, size_t n, const char *key){
+    size_t lo = 0, hi = n;
+    while(lo < hi){ size_t m = lo + (hi - lo) / 2; if(ed_fold_cmp(d[m]->bn, key) < 0) lo = m + 1; else hi = m; }
+    return lo;
+}
+
+/* Path match by folded comparison; a Disc file claimed by more than one Engine row, or an Engine path
+ * equal to several Disc paths, matches nothing. Then the fallback for rows with no path match: same folded
+ * file name and stat() size equal to a non-zero fileBytes, among Disc files no path match took, only when
+ * exactly one file qualifies and no other row falls back to it. Returns the unmatched count. */
+static int match_rows(ed_pass *p){
+    for(size_t i = 0; i < p->ne; i++){
+        ed_erow *e = &p->er[i];
+        size_t lo = lb_path(p->dr, p->nd, e->path), hi = lo;
+        while(hi < p->nd && !ed_fold_cmp(p->dr[hi].path, e->path)) hi++;
+        if(hi - lo == 1){ e->disc = (int)lo; p->dr[lo].claims++; }
+        else if(hi - lo > 1) e->disc = -2;
+    }
+    for(size_t i = 0; i < p->ne; i++)
+        if(p->er[i].disc >= 0 && p->dr[p->er[i].disc].claims > 1) p->er[i].disc = -2;
+    for(size_t i = 0; i < p->ne; i++){
+        ed_erow *e = &p->er[i];
+        if(e->disc != -1 || e->bytes <= 0) continue;
+        int cand = -1, nq = 0;
+        for(size_t k = lb_name(p->byname, p->nd, e->name); k < p->nd && !ed_fold_cmp(p->byname[k]->bn, e->name); k++){
+            ed_drow *d = p->byname[k];
+            struct stat st;
+            if(d->claims || stat(d->path, &st) != 0 || !S_ISREG(st.st_mode) || (int64_t)st.st_size != e->bytes) continue;
+            nq++; cand = (int)(d - p->dr);
+        }
+        if(nq == 1){ e->disc = cand; e->fb = 1; p->dr[cand].fbclaims++; }
+    }
+    int unmatched = 0;
+    for(size_t i = 0; i < p->ne; i++){
+        ed_erow *e = &p->er[i];
+        if(e->fb && p->dr[e->disc].fbclaims > 1){ e->disc = -1; e->fb = 0; }
+        if(e->disc < 0) unmatched++;
+    }
+    return unmatched;
+}
+
+/* The merge for every matched row (newlib: a different library from the last pass, so every BASE counts as
+ * NULL and every rated row as pending). Returns how many Engine rows need writing. */
+static size_t decide(ed_pass *p, int newlib){
+    size_t nw = 0;
+    for(size_t i = 0; i < p->ne; i++){
+        ed_erow *e = &p->er[i];
+        if(e->disc < 0) continue;
+        const ed_drow *d = &p->dr[e->disc];
+        int E = ed_stars_from_engine(e->raw < 0 ? 0 : e->raw > 100 ? 100 : (int)e->raw);
+        int pend = d->has && (d->pending || (newlib && d->stars > 0));
+        int base = d->has && !newlib ? d->base : -1;
+        int stars = d->has ? d->stars : 0;
+        ed_decision dec = ed_merge(pend, base, stars, E);
+        if(dec == ED_WRITE_DISC){
+            e->fin = stars;
+            int want = ed_engine_from_stars(stars);
+            if(want != e->raw){ e->target = want; nw++; }
+        } else e->fin = E;
+        if(d->has){
+            if(newlib || d->pending || d->base != e->fin || d->stars != e->fin)
+                e->act = pend && dec == ED_TAKE_ENGINE ? ACT_WON : (!pend && d->stars != e->fin ? ACT_PULL : ACT_SYNC);
+        } else if(e->fin > 0) e->act = ACT_INSERT;
+    }
+    return nw;
+}
+
+/* The only write to Engine: one transaction of UPDATE Track SET rating = ? WHERE id = ?, after the backup,
+ * and only if nobody committed to m.db since it was read. The backup runs with no Engine transaction open:
+ * its close(2) of m.db would drop any POSIX lock this process held on the file. */
+static ed_result engine_write(ed_pass *p, const ed_config *cfg, const char *uuid, int64_t dv0, ed_stats *stats){
+    if(cfg->abort_fn && cfg->abort_fn(cfg->abort_ctx)){
+        fprintf(stderr, "enginedb: sync: aborted before the Engine write\n");
+        return ED_ABORTED;
+    }
+    ed_result r = ed_backup_ensure(cfg->card_root, uuid, cfg->abort_fn, cfg->abort_ctx);
+    if(r != ED_OK){ fprintf(stderr, "enginedb: sync: no Engine write without a backup (%s)\n", res_name(r)); return r; }
+    int rc = sqlite3_exec(p->eng, "BEGIN IMMEDIATE;", 0, 0, 0);
+    if(rc != SQLITE_OK) return sq_fail(p->eng, rc, "begin Engine write");
+    sqlite3_stmt *st = NULL;
+    int64_t dv = 0;
+    int n = 0;
+    if((rc = data_version(p->eng, &dv)) != SQLITE_OK){ r = sq_fail(p->eng, rc, "Engine data_version"); goto fail; }
+    if(dv != dv0){ fprintf(stderr, "enginedb: sync: Engine library changed during the pass, retry later\n"); r = ED_BUSY; goto fail; }
+    rc = sqlite3_prepare_v2(p->eng, "UPDATE Track SET rating = ? WHERE id = ?", -1, &st, NULL);
+    if(rc != SQLITE_OK){ r = sq_fail(p->eng, rc, "prepare Engine write"); goto fail; }
+    for(size_t i = 0; i < p->ne; i++){
+        const ed_erow *e = &p->er[i];
+        if(e->target < 0) continue;
+        sqlite3_bind_int(st, 1, e->target);
+        sqlite3_bind_int64(st, 2, e->id);
+        rc = sqlite3_step(st);
+        if(rc != SQLITE_DONE){ r = sq_fail(p->eng, rc, "Engine write"); goto fail; }
+        if(sqlite3_changes(p->eng) != 1){
+            fprintf(stderr, "enginedb: sync: Engine Track id %lld not updated\n", (long long)e->id);
+            r = ED_ERROR; goto fail;
+        }
+        sqlite3_reset(st);
+        n++;
+    }
+    sqlite3_finalize(st); st = NULL;
+    rc = sqlite3_exec(p->eng, "COMMIT;", 0, 0, 0);
+    if(rc != SQLITE_OK){ r = sq_fail(p->eng, rc, "commit Engine write"); goto fail; }
+    stats->written = n;
+    return ED_OK;
+fail:
+    sqlite3_finalize(st);
+    if(!sqlite3_get_autocommit(p->eng)) sqlite3_exec(p->eng, "ROLLBACK;", 0, 0, 0);
+    return r;
+}
+
+static int meta_put(sqlite3_stmt *st, const char *k, const char *v){
+    sqlite3_bind_text(st, 1, k, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, v, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    sqlite3_reset(st);
+    return rc == SQLITE_DONE ? SQLITE_OK : rc;
+}
+
+/* One Disc transaction. A row is cleared only if STARS and UPDATED_AT are still what the pass read, so a
+ * rating changed during the pass stays pending; its BASE still records what Engine holds now. */
+static ed_result disc_write(ed_pass *p, const ed_config *cfg, int newlib, const char *uuid,
+                            const char *mt, const char *sz, ed_stats *stats){
+#ifdef ED_TEST
+    if(ed_test_before_disc_commit) ed_test_before_disc_commit(p->disc);
+#endif
+    enum { CLR, BAS, INS, META, NST };
+    static const char *const sql[NST] = {
+        "UPDATE DISKOS_RATINGS SET PENDING=0, BASE=?1, STARS=?1 WHERE PATH=?2 AND STARS=?3 AND UPDATED_AT=?4;",
+        "UPDATE DISKOS_RATINGS SET BASE=?1 WHERE PATH=?2;",
+        "INSERT INTO DISKOS_RATINGS(PATH,STARS,BASE,PENDING,UPDATED_AT) VALUES(?1,?2,?2,0,?3) ON CONFLICT(PATH) DO NOTHING;",
+        "INSERT INTO DISKOS_ENGINE_META(K,V) VALUES(?1,?2) ON CONFLICT(K) DO UPDATE SET V=excluded.V;",
+    };
+    sqlite3_stmt *st[NST] = { 0 };
+    ed_result r = ED_ERROR;
+    int pulled = 0, won = 0;
+    int rc = sqlite3_exec(p->disc, "BEGIN IMMEDIATE;", 0, 0, 0);
+    if(rc != SQLITE_OK) return sq_fail(p->disc, rc, "begin song.db write");
+    /* A new library does not know the Disc's unmatched ratings: BASE NULL, rated rows pending until it does. */
+    if(newlib && (rc = sqlite3_exec(p->disc, "UPDATE DISKOS_RATINGS SET BASE=NULL, PENDING=CASE WHEN STARS>0 THEN 1 "
+                                    "ELSE PENDING END WHERE BASE IS NOT NULL OR (STARS>0 AND PENDING=0);", 0, 0, 0)) != SQLITE_OK){
+        r = sq_fail(p->disc, rc, "reset BASE for a new library"); goto out;
+    }
+    for(int i = 0; i < NST; i++)
+        if((rc = sqlite3_prepare_v2(p->disc, sql[i], -1, &st[i], NULL)) != SQLITE_OK){ r = sq_fail(p->disc, rc, "prepare song.db write"); goto out; }
+    for(size_t i = 0; i < p->ne; i++){
+        const ed_erow *e = &p->er[i];
+        if(e->act == ACT_NONE) continue;
+        const ed_drow *d = &p->dr[e->disc];
+        sqlite3_stmt *s = st[e->act == ACT_INSERT ? INS : CLR];
+        if(e->act == ACT_INSERT){
+            sqlite3_bind_text(s, 1, d->path, -1, SQLITE_STATIC);
+            sqlite3_bind_int(s, 2, e->fin);
+            sqlite3_bind_int64(s, 3, (sqlite3_int64)cfg->now);
+        } else {
+            sqlite3_bind_int(s, 1, e->fin);
+            sqlite3_bind_text(s, 2, d->path, -1, SQLITE_STATIC);
+            sqlite3_bind_int(s, 3, d->stars);
+            sqlite3_bind_int64(s, 4, (sqlite3_int64)d->upd);
+        }
+        rc = sqlite3_step(s);
+        sqlite3_reset(s);
+        if(rc != SQLITE_DONE){ r = sq_fail(p->disc, rc, "song.db write"); goto out; }
+        if(sqlite3_changes(p->disc) == 1){
+            pulled += e->act == ACT_PULL || e->act == ACT_INSERT;
+            won += e->act == ACT_WON;
+            continue;
+        }
+        /* changed (or inserted) on the Disc during the pass: keep it pending, record Engine's value */
+        sqlite3_bind_int(st[BAS], 1, e->fin);
+        sqlite3_bind_text(st[BAS], 2, d->path, -1, SQLITE_STATIC);
+        rc = sqlite3_step(st[BAS]);
+        sqlite3_reset(st[BAS]);
+        if(rc != SQLITE_DONE){ r = sq_fail(p->disc, rc, "song.db write"); goto out; }
+    }
+    if((rc = meta_put(st[META], "engine_uuid", uuid)) != SQLITE_OK || (rc = meta_put(st[META], "engine_mtime", mt)) != SQLITE_OK ||
+       (rc = meta_put(st[META], "engine_size", sz)) != SQLITE_OK){
+        r = sq_fail(p->disc, rc, "song.db meta write"); goto out;
+    }
+    for(int i = 0; i < NST; i++){ sqlite3_finalize(st[i]); st[i] = NULL; }
+    rc = sqlite3_exec(p->disc, "COMMIT;", 0, 0, 0);
+    if(rc != SQLITE_OK){ r = sq_fail(p->disc, rc, "commit song.db write"); goto out; }
+    stats->pulled = pulled;
+    stats->engine_won = won;
+    r = ED_OK;
+out:
+    for(int i = 0; i < NST; i++) sqlite3_finalize(st[i]);
+    if(r != ED_OK && !sqlite3_get_autocommit(p->disc)) sqlite3_exec(p->disc, "ROLLBACK;", 0, 0, 0);
+    return r;
+}
+
+static ed_result sync_pass(const ed_config *cfg, ed_stats *stats, ed_pass *p){
+    if(!cfg || !cfg->card_root || !cfg->disc_db){ fprintf(stderr, "enginedb: sync refused: incomplete config\n"); return ED_ERROR; }
+    char dbp[ED_PATH_MAX], walp[ED_PATH_MAX], edir[ED_PATH_MAX];
+    if(snprintf(dbp, sizeof dbp, "%s/" ED_DB_DIR "/m.db", cfg->card_root) >= (int)sizeof dbp ||
+       snprintf(walp, sizeof walp, "%s-wal", dbp) >= (int)sizeof walp ||
+       snprintf(edir, sizeof edir, "%s/Engine Library/", cfg->card_root) >= (int)sizeof edir){
+        fprintf(stderr, "enginedb: sync refused: path too long\n");
+        return ED_ERROR;
+    }
+    ed_result r = open_disc(cfg->disc_db, &p->disc);
+    if(r != ED_OK) return r;
+
+    struct stat st;
+    if(stat(dbp, &st) != 0){
+        if(errno == ENOENT || errno == ENOTDIR){ fprintf(stderr, "enginedb: sync: no Engine library at %s\n", dbp); return ED_NO_LIBRARY; }
+        fprintf(stderr, "enginedb: sync: stat %s: %s\n", dbp, strerror(errno));
+        return ED_ERROR;
+    }
+    ed_meta m;
+    if((r = read_meta(p->disc, &m)) != ED_OK) return r;
+    char mt[48], sz[32];
+    fmt_stat(&st, mt, sizeof mt, sz, sizeof sz);
+    if(!strcmp(m.mtime, mt) && !strcmp(m.size, sz) && !m.pending) return ED_UNCHANGED;
+
+    if((r = engine_precheck(dbp, walp)) != ED_OK) return r;
+    int rc = sqlite3_open_v2(dbp, &p->eng, SQLITE_OPEN_READWRITE, NULL);
+    if(rc != SQLITE_OK) return sq_fail(p->eng, rc, "open Engine library");
+    sqlite3_busy_timeout(p->eng, ED_BUSY_MS);
+    sqlite3_db_config(p->eng, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, (int *)0);
+    /* One read transaction: the gate, the data version and Track are one snapshot. The first read rolls
+     * back a hot journal, before anything is backed up. */
+    if((rc = sqlite3_exec(p->eng, "BEGIN;", 0, 0, 0)) != SQLITE_OK) return sq_fail(p->eng, rc, "begin Engine read");
+    char uuid[ED_UUID_MAX];
+    if((r = engine_gate(p->eng, uuid, sizeof uuid)) != ED_OK) return r;
+    if(stat(walp, &st) == 0){
+        fprintf(stderr, "enginedb: sync refused: %s appeared after opening\n", walp);
+        return ED_UNSUPPORTED;
+    }
+    int64_t dv0 = 0;
+    if((rc = data_version(p->eng, &dv0)) != SQLITE_OK) return sq_fail(p->eng, rc, "Engine data_version");
+    if((r = load_engine(p, cfg->card_root)) != ED_OK) return r;
+    if((rc = sqlite3_exec(p->eng, "COMMIT;", 0, 0, 0)) != SQLITE_OK) return sq_fail(p->eng, rc, "end Engine read");
+
+    if((r = load_disc(p, edir)) != ED_OK) return r;
+    /* No uuid recorded yet means no earlier library: BASE is only ever written together with it. */
+    int newlib = m.uuid[0] && strcmp(m.uuid, uuid) != 0;
+    if(newlib) fprintf(stderr, "enginedb: sync: Engine library changed from %s to %s, Disc ratings it lacks stay pending\n", m.uuid, uuid);
+    stats->unmatched = match_rows(p);
+    if(decide(p, newlib) && (r = engine_write(p, cfg, uuid, dv0, stats)) != ED_OK) return r;
+    sqlite3_close(p->eng);
+    p->eng = NULL;
+    if(stat(dbp, &st) != 0){ fprintf(stderr, "enginedb: sync: stat %s: %s\n", dbp, strerror(errno)); return ED_ERROR; }
+    fmt_stat(&st, mt, sizeof mt, sz, sizeof sz);
+    return disc_write(p, cfg, newlib, uuid, mt, sz, stats);
+}
+
+static void close_db(sqlite3 *db){
+    if(!db) return;
+    if(!sqlite3_get_autocommit(db)) sqlite3_exec(db, "ROLLBACK;", 0, 0, 0);
+    sqlite3_close(db);
+}
+
+ed_result ed_sync(const ed_config *cfg, ed_stats *stats){
+    ed_stats local;
+    if(!stats) stats = &local;
+    memset(stats, 0, sizeof *stats);
+    ed_pass p;
+    memset(&p, 0, sizeof p);
+    ed_result r = sync_pass(cfg, stats, &p);
+    close_db(p.eng);
+    close_db(p.disc);
+    for(size_t i = 0; i < p.ne; i++){ free(p.er[i].path); free(p.er[i].name); }
+    for(size_t i = 0; i < p.nd; i++) free(p.dr[i].path);
+    for(size_t i = 0; i < p.nr; i++) free(p.rr[i].path);
+    free(p.er); free(p.dr); free(p.byname); free(p.rr);
+    fprintf(stderr, "enginedb: sync %s: pulled %d, written %d, engine won %d, unmatched %d\n",
+            res_name(r), stats->pulled, stats->written, stats->engine_won, stats->unmatched);
+    return r;
+}

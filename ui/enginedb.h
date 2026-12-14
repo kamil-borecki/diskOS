@@ -62,10 +62,35 @@ typedef int (*ed_abort_fn)(void *ctx);
  * gives ED_BACKUP_FAILED. No m.db -> ED_NO_LIBRARY. Never opens m.db for writing. */
 ed_result ed_backup_ensure(const char *card_root, const char *uuid, ed_abort_fn abort_fn, void *ctx);
 
+/* One sync pass between the Disc (disc_db = song.db) and the Engine library on the card. */
+typedef struct {
+    const char *card_root;   /* ED_CARD_ROOT on the device */
+    const char *disc_db;     /* song.db path; must exist */
+    ed_abort_fn abort_fn;    /* may be NULL; checked once before the backup and Engine write, and by the copy */
+    void *abort_ctx;
+    int64_t now;             /* unix time for rows inserted by a pull */
+} ed_config;
+
+typedef struct {
+    int pulled;      /* not-pending Disc rows whose STARS were inserted or changed from Engine */
+    int written;     /* Engine Track rows updated */
+    int engine_won;  /* pending Disc rows resolved by taking Engine's value */
+    int unmatched;   /* Engine rows with a resolvable path and no Disc match */
+} ed_stats;
+
+/* The pass (spec steps 2-9). Fails closed: the schema gate, the rollback-journal check and the one-time
+ * backup all run before the only Engine write, UPDATE Track SET rating=? WHERE id=?, and any refusal or
+ * error writes nothing to Engine. Logs one "enginedb: " summary line per pass, plus one line per refusal
+ * or failure. stats may be NULL. */
+ed_result ed_sync(const ed_config *cfg, ed_stats *stats);
+
 #ifdef ED_TEST
 /* Host-test seams, built only with -DED_TEST. */
 extern int64_t ed_test_free_bytes;       /* -1 = use statvfs */
 extern int ed_test_abort_after_chunks;   /* -1 = off; N = abort once N chunks have been copied */
+/* Called after the Engine phase, before the Disc transaction: a change made here is a change made
+ * during the pass. */
+extern void (*ed_test_before_disc_commit)(sqlite3 *disc);
 #endif
 
 #endif
