@@ -1847,12 +1847,12 @@ int mdb_record_play(const char *path){
 }
 /* Star rating 0..5 for a song path (0 = unrated), -1 on error. */
 int mdb_rating_get(const char *path){
-    sqlite3 *d = db(); if(!d) return -1;
+    sqlite3 *d = db(); if(!d){ fprintf(stderr, "enginedb: rating_get: song.db unavailable\n"); return -1; }
     return ed_rating_get(d, path);
 }
 /* Set the rating (marks it pending for the Engine sync); 1 = stored, 0 = failed. */
 int mdb_rating_set(const char *path, int stars){
-    sqlite3 *d = db(); if(!d) return 0;
+    sqlite3 *d = db(); if(!d){ fprintf(stderr, "enginedb: rating_set: song.db unavailable\n"); return 0; }
     return ed_rating_set(d, path, stars, (int64_t)time(NULL));
 }
 /* Fill `out` with songs from PLAY_STATS joined to SONG, ordered by plays (by_recent=0) or by

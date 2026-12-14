@@ -3,6 +3,7 @@
 /* Engine DJ library access: pure logic (see enginedb.h). */
 #include "enginedb.h"
 #include <string.h>
+#include <stdio.h>
 
 /* Decode one code point at *s. Invalid or truncated sequences (including overlongs, surrogates and
  * values above U+10FFFF) yield 0x110000 + the first byte and consume one byte, so they never equal
@@ -96,27 +97,36 @@ const char ED_DISC_DDL[] =
     "CREATE TABLE IF NOT EXISTS DISKOS_ENGINE_META(K TEXT PRIMARY KEY, V TEXT NOT NULL);";
 
 int ed_rating_get(sqlite3 *disc, const char *path){
-    if(!disc || !path) return -1;
+    if(!disc || !path){ fprintf(stderr, "enginedb: rating_get: %s\n", !disc ? "no database" : "no path"); return -1; }
     sqlite3_stmt *st;
-    if(sqlite3_prepare_v2(disc, "SELECT STARS FROM DISKOS_RATINGS WHERE PATH=?1;", -1, &st, NULL) != SQLITE_OK) return -1;
+    if(sqlite3_prepare_v2(disc, "SELECT STARS FROM DISKOS_RATINGS WHERE PATH=?1;", -1, &st, NULL) != SQLITE_OK){
+        fprintf(stderr, "enginedb: rating_get prepare: %s\n", sqlite3_errmsg(disc)); return -1;
+    }
     sqlite3_bind_text(st, 1, path, -1, SQLITE_TRANSIENT);
     int rc = sqlite3_step(st), stars = -1;
     if(rc == SQLITE_ROW) stars = sqlite3_column_int(st, 0);
     else if(rc == SQLITE_DONE) stars = 0;
+    else fprintf(stderr, "enginedb: rating_get step: %s\n", sqlite3_errmsg(disc));
     sqlite3_finalize(st);
     return stars;
 }
 
 int ed_rating_set(sqlite3 *disc, const char *path, int stars, int64_t now){
-    if(!disc || !path || stars < 0 || stars > 5) return 0;
+    if(!disc || !path || stars < 0 || stars > 5){
+        fprintf(stderr, "enginedb: rating_set refused: %s\n", !disc ? "no database" : !path ? "no path" : "stars out of range");
+        return 0;
+    }
     sqlite3_stmt *st;
     if(sqlite3_prepare_v2(disc,
         "INSERT INTO DISKOS_RATINGS(PATH,STARS,BASE,PENDING,UPDATED_AT) VALUES(?1,?2,NULL,1,?3) "
-        "ON CONFLICT(PATH) DO UPDATE SET STARS=?2, PENDING=1, UPDATED_AT=?3;", -1, &st, NULL) != SQLITE_OK) return 0;
+        "ON CONFLICT(PATH) DO UPDATE SET STARS=?2, PENDING=1, UPDATED_AT=?3;", -1, &st, NULL) != SQLITE_OK){
+        fprintf(stderr, "enginedb: rating_set prepare: %s\n", sqlite3_errmsg(disc)); return 0;
+    }
     sqlite3_bind_text(st, 1, path, -1, SQLITE_TRANSIENT);
     sqlite3_bind_int(st, 2, stars);
     sqlite3_bind_int64(st, 3, (sqlite3_int64)now);
     int rc = sqlite3_step(st);
+    if(rc != SQLITE_DONE) fprintf(stderr, "enginedb: rating_set step: %s\n", sqlite3_errmsg(disc));
     sqlite3_finalize(st);
     return rc == SQLITE_DONE;
 }
