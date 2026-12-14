@@ -23,6 +23,27 @@ a set happens while listening, not later at a computer.
   (libdjinterop `src/djinterop/engine/schema/schema_3_0_2.cpp`).
 - `Track.rating` is an INTEGER; Engine stores whole stars as 0, 20, 40, 60, 80, 100.
   `Track.path` is relative to the `Engine Library` folder (e.g. `../Music/A/b.flac`) and is UNIQUE.
+
+### Verified on Kamil's card (`m.db` copy, 2026-12-14, read-only)
+
+- Schema **3.0.3** (`Information` row: major 3, minor 0, patch 3), newer than libdjinterop's latest
+  (3.0.2). `Track` has exactly the 3.0.2 columns; the only new table is
+  `OfflineStreamingMetadata` (Beatport offline data). The `rating` timestamp trigger is present
+  and identical to 3.0.2.
+- Rollback journal, not WAL (file header bytes 18/19 = 1/1). Page size 4096, 341 MB.
+- 14,858 tracks. Unrated is `0`; there are no NULL ratings. 483 tracks are already rated on the
+  Mixstream (465 × 5★, 5 × 4★, 11 × 3★, 2 × 1★).
+- 54 rows have `path` NULL: Beatport LINK streaming tracks. They are skipped.
+- Every other `path` starts with exactly one `../` followed by a folder at the card root
+  (`../MUZYKA/…`, `../muzyka/…`, `../papaj/…`, `../Sessions/…`), so `../X` maps to `/tmp/sdcard/X`.
+  No absolute paths, backslashes, `./` or `//`.
+- The same folder appears as both `MUZYKA` and `muzyka`, and 110 `filename` values differ from
+  the path's last part only in letter case. Engine kept the case it was given; the card's file
+  system ignores case. No two rows name the same file case-insensitively.
+- All 857 non-ASCII paths are NFC; no Unicode normalisation is needed.
+- 856 groups of rows share the same file name and size (the same track in different folders), and
+  182 rows have `fileBytes` 0 or NULL, so the name+size fallback often cannot decide.
+- `lastEditTime` is an INTEGER of Unix seconds.
 - Schema 3.0.x has a trigger `trigger_after_update_only_Track_timestamp`: updating `rating` sets
   `lastEditTime = strftime('%s')`, using the clock of whoever writes. Plain SQL, no custom functions.
 - Engine's third-party guidance: do not change the schema; do not write while Engine has the
@@ -116,8 +137,8 @@ One pass:
 3. Open it read-write, `busy_timeout` short. Do not change `journal_mode`; if a `-wal` file
    exists SQLite handles it.
 4. **Gate (fail closed):** the `Information` schema version must be on an explicit list of
-   versions checked against a real database or libdjinterop's schema: initially 3.0.0, 3.0.1 and
-   3.0.2 (Engine DJ 4.5 and 5.x), plus whatever Kamil's card reports once verified. `Track` must
+   versions checked against a real database or libdjinterop's schema: 3.0.0, 3.0.1 and 3.0.2
+   (libdjinterop) and 3.0.3 (Kamil's card). `Track` must
    also have `id`, `path`, `filename`, `fileBytes`, `rating`. Anything else → close, mark
    unsupported for this card session, toast once, stop. (Builder's call, following the repo
    rule in `agents/AGENTS.md` to map known versions and refuse unknown ones. Trade-off: a
@@ -130,9 +151,13 @@ One pass:
    margin) before copying, copy in the background, and let a USB export or shutdown interrupt the
    copy cleanly: delete the partial file and retry on the next pass.
 6. **Pull:** read `id, path, filename, fileBytes, rating` for all tracks. Map each `path` to an
-   absolute card path by resolving it against `/tmp/sdcard/Engine Library/`. Match to
-   `DISKOS_RATINGS`/`SONG` rows by exact path; if none, by same file name **and** same
-   `fileBytes` when that match is unique. Unmatched Engine tracks are ignored.
+   absolute card path by resolving it against `/tmp/sdcard/Engine Library/` (`../X` →
+   `/tmp/sdcard/X`); skip rows with a NULL `path`. Match to `DISKOS_RATINGS`/`SONG` rows by path
+   compared **case-insensitively**, as the card's file system does: fold ASCII, Latin-1 and
+   Latin Extended-A (which covers Polish letters) and compare everything else byte for byte. If
+   there is no path match, fall back to the same file name (case-insensitive) **and** the same
+   non-zero `fileBytes`, only when exactly one Engine row and one Disc file qualify. Unmatched
+   Engine tracks are ignored.
    **Library identity:** the `Information.uuid` last synced is kept in `DISKOS_META`. If the
    card's uuid differs (Engine recreated its library, or another card), every `BASE` is treated
    as NULL and every row with `STARS > 0` as pending before merging. Disc ratings are then never
@@ -150,8 +175,9 @@ One pass:
 9. Commit, close, `sd_write_end()`, `sd_io_end()`. The Engine DB is never kept open between
    passes, so a USB export is never held up for long.
 
-Clearing a rating writes `0` (verify on Kamil's DB that Engine uses 0, not NULL, for unrated; if
-NULL, write NULL).
+Clearing a rating writes `0`, which is how Engine marks unrated (verified on Kamil's card).
+
+The first pass on Kamil's card pulls his 483 existing Mixstream ratings onto the Disc.
 
 ### Code shape
 
@@ -204,15 +230,14 @@ NULL, write NULL).
   timestamp; Engine Desktop's drive sync may use it.
 - Engine could change its schema in a later release; the gate then stops writes instead of
   guessing, and ratings stay on the Disc.
-- Unverified until checked on Kamil's card: the exact `path` format, `0` vs `NULL` for unrated,
-  journal mode, Unicode normalisation of paths.
+- Verified on one card only. Another card, or Engine 3.0.0–3.0.2 libraries, may differ in ways
+  this card does not show; the gate and the logs are the guard.
 - Kamil does not use Engine DJ Desktop: every track in the card's Engine library was added on the
   Mixstream from his own folders, so Engine paths point at the files the Disc plays and Engine
   keeps no copies on the card. As a guard, matching ignores any Disc file under
   `Engine Library/` (the scanner skips only dot-names, `ui/scanner.c:2166`).
-- The first step of the build is checking a copy of Kamil's real `m.db` (taken over SSH in Debug
-  Mode when the first build is deployed, or via USB Storage). The matching code is finalised only
-  after that check.
+- Kamil's real `m.db` was checked read-only on his Mac (see "Verified on Kamil's card"). Tests
+  run on copies of it there or locally; the file never enters the repo.
 
 ## Left to the builder
 
