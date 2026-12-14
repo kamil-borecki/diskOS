@@ -141,10 +141,13 @@ int ed_rating_set(sqlite3 *disc, const char *path, int stars, int64_t now){
 #define ED_DB_DIR      "Engine Library/Database2"
 #define ED_BAK_CHUNK   (1 << 20)
 #define ED_BAK_MARGIN  (16LL << 20)
+#define ED_BAK_SYNC    (16LL << 20)    /* fdatasync the copy this often */
 
 #ifdef ED_TEST
 int64_t ed_test_free_bytes = -1;
 int ed_test_abort_after_chunks = -1;
+int ed_test_datasync_calls;
+int ed_test_datasync_fail_at;
 #endif
 
 static int64_t free_bytes(const char *root){
@@ -161,6 +164,13 @@ static void fsync_dir(const char *dir){
     if(fd < 0){ fprintf(stderr, "enginedb: backup: open dir %s: %s\n", dir, strerror(errno)); return; }
     if(fsync(fd) != 0) fprintf(stderr, "enginedb: backup: fsync dir %s: %s\n", dir, strerror(errno));
     close(fd);
+}
+
+static int bak_datasync(int fd){
+#ifdef ED_TEST
+    if(++ed_test_datasync_calls == ed_test_datasync_fail_at){ errno = EIO; return -1; }
+#endif
+    return fdatasync(fd);
 }
 
 static ed_result bak_fail(const char *what, const char *part){
@@ -190,6 +200,9 @@ ed_result ed_backup_ensure(const char *card_root, const char *uuid, ed_abort_fn 
         return bak_fail("open m.db", NULL);
     }
     if(fstat(src, &st) != 0){ ed_result r = bak_fail("stat m.db", NULL); close(src); return r; }
+    /* A partial copy left by an earlier run (power cut, crash) must not count against the free space. */
+    if(unlink(part) != 0 && errno != ENOENT && errno != ENOTDIR)
+        fprintf(stderr, "enginedb: backup: remove stale %s: %s\n", part, strerror(errno));
     int64_t fb = free_bytes(card_root);
     if(fb < 0){ close(src); return ED_BACKUP_FAILED; }
     if(fb < (int64_t)st.st_size + ED_BAK_MARGIN){
@@ -203,8 +216,12 @@ ed_result ed_backup_ensure(const char *card_root, const char *uuid, ed_abort_fn 
     char *buf = malloc(ED_BAK_CHUNK);
     if(!buf){ errno = ENOMEM; ed_result r = bak_fail("alloc buffer", part); close(dst); close(src); return r; }
 
+    /* The first copy (hundreds of MB) runs while music plays on a device with little RAM: each chunk read
+     * and written is dropped from the page cache (advice only, failures ignored), and the copy is pushed to
+     * the card every ED_BAK_SYNC bytes so its pages are clean and can be dropped too. */
     ed_result res = ED_OK;
     int chunks = 0;
+    int64_t done = 0, synced = 0;
     for(;;){
         int stop = abort_fn && abort_fn(ctx);
 #ifdef ED_TEST
@@ -225,9 +242,21 @@ ed_result ed_backup_ensure(const char *card_root, const char *uuid, ed_abort_fn 
             off += w;
         }
         if(res != ED_OK) break;
+        (void)posix_fadvise(src, (off_t)done, (off_t)n, POSIX_FADV_DONTNEED);
+        (void)posix_fadvise(dst, (off_t)done, (off_t)n, POSIX_FADV_DONTNEED);
+        done += n;
         chunks++;
+        if(done - synced >= ED_BAK_SYNC){
+            if(bak_datasync(dst) != 0){ res = bak_fail("fdatasync .part", part); break; }
+            (void)posix_fadvise(dst, (off_t)synced, (off_t)(done - synced), POSIX_FADV_DONTNEED);
+            synced = done;
+        }
     }
     free(buf);
+    if(res == ED_OK && done > synced){
+        if(bak_datasync(dst) != 0) res = bak_fail("fdatasync .part", part);
+        else (void)posix_fadvise(dst, (off_t)synced, (off_t)(done - synced), POSIX_FADV_DONTNEED);
+    }
     if(res == ED_OK && fsync(dst) != 0) res = bak_fail("fsync .part", part);
     if(close(dst) != 0 && res == ED_OK) res = bak_fail("close .part", part);
     close(src);

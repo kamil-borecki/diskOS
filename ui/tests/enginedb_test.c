@@ -267,6 +267,65 @@ static void c_backup_missing_db(void){
     CHECK(!exists(dir), "no folder created");
     CASE_DONE();
 }
+static void c_backup_dir_is_file(void){
+    card_new("dirfile"); size_t n = 1u << 20; unsigned char *b = write_db(n);
+    char dir[600], part[600], bak[600], db[600];
+    mkp(dir, sizeof dir, "diskOS"); mkp(part, sizeof part, "diskOS/m.db.u1.bak.part");
+    mkp(bak, sizeof bak, "diskOS/m.db.u1.bak"); mkp(db, sizeof db, "m.db");
+    FILE *f = fopen(dir, "wb"); CHECK(f && fputs("not a folder", f) >= 0, "Database2/diskOS as a file"); fclose(f);
+    CHECK(ed_backup_ensure(g_card, "u1", NULL, NULL) == ED_BACKUP_FAILED, "backup failed");
+    struct stat s; CHECK(stat(dir, &s) == 0 && S_ISREG(s.st_mode) && s.st_size == 12, "the file is left alone");
+    CHECK(!exists(part) && !exists(bak), "no part, no bak");
+    CHECK(file_eq(db, b, n), "m.db untouched");
+    free(b); CASE_DONE();
+}
+static void c_backup_bad_uuid(void){
+    card_new("baduuid"); size_t n = 1u << 20; unsigned char *b = write_db(n);
+    CHECK(ed_backup_ensure(g_card, "", NULL, NULL) == ED_ERROR, "empty uuid");
+    CHECK(ed_backup_ensure(g_card, "a/b", NULL, NULL) == ED_ERROR, "uuid with a slash");
+    CHECK(ed_backup_ensure(g_card, NULL, NULL, NULL) == ED_ERROR, "no uuid");
+    CHECK(ed_backup_ensure(NULL, "u1", NULL, NULL) == ED_ERROR, "no card root");
+    char dir[600], db[600]; mkp(dir, sizeof dir, "diskOS"); mkp(db, sizeof db, "m.db");
+    CHECK(!exists(dir), "nothing created");
+    CHECK(file_eq(db, b, n), "m.db untouched");
+    free(b); CASE_DONE();
+}
+static void c_backup_stale_part_removed_first(void){
+    /* A .part left by an earlier run (power cut mid-copy) is removed before the free-space check, so it
+     * does not count against the space the new copy needs. */
+    card_new("stale"); size_t n = 1u << 20; unsigned char *b = write_db(n);
+    char part[600], bak[600]; mkp(part, sizeof part, "diskOS/m.db.u1.bak.part"); mkp(bak, sizeof bak, "diskOS/m.db.u1.bak");
+    char dir[600]; mkp(dir, sizeof dir, "diskOS"); CHECK(mkdir(dir, 0777) == 0, "mkdir");
+    FILE *f = fopen(part, "wb"); CHECK(f && fwrite(b, 1, 4096, f) == 4096, "stale part"); fclose(f);
+    ed_test_free_bytes = 0;
+    CHECK(ed_backup_ensure(g_card, "u1", NULL, NULL) == ED_NO_SPACE, "no space");
+    CHECK(!exists(part), "stale part removed before the check");
+    ed_test_free_bytes = -1;
+    CHECK(ed_backup_ensure(g_card, "u1", NULL, NULL) == ED_OK && file_eq(bak, b, n), "then a full copy");
+    free(b); CASE_DONE();
+}
+static void c_backup_datasync_every_16mib(void){
+    /* The copy is pushed to the card every 16 MiB and once more at the end, so the page cache it fills can be
+     * dropped while music plays; a failed fdatasync fails the backup and removes the .part. */
+    card_new("datasync"); size_t n = (16u << 20) + 1; unsigned char *b = write_db(n);
+    char part[600], bak[600], db[600];
+    mkp(part, sizeof part, "diskOS/m.db.u1.bak.part"); mkp(bak, sizeof bak, "diskOS/m.db.u1.bak"); mkp(db, sizeof db, "m.db");
+    ed_test_datasync_calls = 0;
+    CHECK(ed_backup_ensure(g_card, "u1", NULL, NULL) == ED_OK, "ok");
+    CHECK(ed_test_datasync_calls == 2, "fdatasync at 16 MiB and for the last byte");
+    CHECK(file_eq(bak, b, n), "bak identical");
+    for(int at = 1; at <= 2; at++){   /* the 16 MiB sync, then the final one */
+        CHECK(unlink(bak) == 0, "drop bak");
+        ed_test_datasync_calls = 0; ed_test_datasync_fail_at = at;
+        CHECK(ed_backup_ensure(g_card, "u1", NULL, NULL) == ED_BACKUP_FAILED, "fdatasync failure fails the backup");
+        CHECK(ed_test_datasync_calls == at, "stopped at the failure");
+        CHECK(!exists(part) && !exists(bak), "no part, no bak");
+        CHECK(file_eq(db, b, n), "m.db untouched");
+        ed_test_datasync_fail_at = 0;
+        CHECK(ed_backup_ensure(g_card, "u1", NULL, NULL) == ED_OK, "retry ok");
+    }
+    free(b); CASE_DONE();
+}
 
 /* ---- sync pass ---- */
 typedef struct { const char *path; const char *filename; long long bytes; int rating; } erow_t;  /* path may be NULL */
@@ -1283,6 +1342,10 @@ int main(void){
         {"backup_no_space",        c_backup_no_space},
         {"backup_abort_removes_part", c_backup_abort_removes_part},
         {"backup_missing_db",      c_backup_missing_db},
+        {"backup_dir_is_file",     c_backup_dir_is_file},
+        {"backup_bad_uuid",        c_backup_bad_uuid},
+        {"backup_stale_part_removed_first", c_backup_stale_part_removed_first},
+        {"backup_datasync_every_16mib", c_backup_datasync_every_16mib},
         {"sync_no_library",        c_sync_no_library},
         {"sync_unknown_schema",    c_sync_unknown_schema},
         {"sync_missing_rating_column", c_sync_missing_rating_column},

@@ -56,10 +56,13 @@ typedef enum {
 typedef int (*ed_abort_fn)(void *ctx);
 
 /* One-time, fail-closed copy of <card_root>/Engine Library/Database2/m.db to
- * Database2/diskOS/m.db.<uuid>.bak. ED_OK at once if that backup exists. Needs free space of at least
- * size(m.db) + 16 MiB (else ED_NO_SPACE). Copies to .bak.part in 1 MiB chunks, checking abort_fn
- * (may be NULL) before each chunk; abort -> .part removed, ED_ABORTED. Any I/O error removes .part and
- * gives ED_BACKUP_FAILED. No m.db -> ED_NO_LIBRARY. Never opens m.db for writing. */
+ * Database2/diskOS/m.db.<uuid>.bak. ED_OK at once if that backup exists. A .bak.part left by an earlier
+ * run is removed first; then it needs free space of at least size(m.db) + 16 MiB (else ED_NO_SPACE).
+ * Copies to .bak.part in 1 MiB chunks, checking abort_fn (may be NULL) before each chunk; abort -> .part
+ * removed, ED_ABORTED. Each chunk is dropped from the page cache on both files, and the copy is
+ * fdatasync'd every 16 MiB and at the end, then fsync'd. Any I/O or sync error removes .part and gives
+ * ED_BACKUP_FAILED. A bad uuid ("" or with '/') is ED_ERROR. No m.db -> ED_NO_LIBRARY. Never opens m.db
+ * for writing. */
 ed_result ed_backup_ensure(const char *card_root, const char *uuid, ed_abort_fn abort_fn, void *ctx);
 
 /* One sync pass between the Disc (disc_db = song.db) and the Engine library on the card. */
@@ -100,6 +103,8 @@ ed_result ed_sync(const ed_config *cfg, ed_stats *stats);
 /* Host-test seams, built only with -DED_TEST. */
 extern int64_t ed_test_free_bytes;       /* -1 = use statvfs */
 extern int ed_test_abort_after_chunks;   /* -1 = off; N = abort once N chunks have been copied */
+extern int ed_test_datasync_calls;       /* fdatasync calls made by the backup copy */
+extern int ed_test_datasync_fail_at;     /* 0 = off; N = the Nth fdatasync call fails with EIO */
 /* Called after the reads and the backup, just before the write transactions begin (song.db's, then
  * Engine's): a change made here is a change made during the pass. */
 extern void (*ed_test_before_disc_commit)(sqlite3 *disc);
