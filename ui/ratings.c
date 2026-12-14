@@ -33,6 +33,7 @@ static pthread_cond_t g_cv;                 /* CLOCK_MONOTONIC, set up in rating
 static int g_started;                       /* worker running (g_mu) */
 static int g_requested;                     /* a pass is wanted (g_mu) */
 static struct timespec g_last_req;          /* monotonic time of the latest request (g_mu) */
+static int g_rating_changed;                /* a pass changed Disc ratings; UI must refresh (g_mu) */
 static int g_toast_pending = TOAST_NONE;    /* message waiting for the UI thread (g_mu) */
 static int g_toast_gen_valid[TOAST_KINDS];  /* a toast of this kind was queued for g_toast_gen[] (g_mu) */
 static uint64_t g_toast_gen[TOAST_KINDS];   /* sd_io_media_generation() it was queued for (g_mu) */
@@ -89,6 +90,12 @@ static void run_pass(void){
     sd_io_end();
     fprintf(stderr, "ratings: pass %s (pulled %d, written %d, engine won %d, unmatched %d)\n",
             result_name(r), st.pulled, st.written, st.engine_won, st.unmatched);
+    if(st.pulled > 0 || st.engine_won > 0){
+        pthread_mutex_lock(&g_mu);
+        g_rating_changed = 1;
+        pthread_mutex_unlock(&g_mu);
+        ui_notify(UI_WAKE_RATINGS);   /* outside g_mu */
+    }
     /* ED_BUSY and ED_ERROR may follow an Engine commit: nothing to undo, the next request retries. */
     if(r == ED_UNSUPPORTED) toast_post(TOAST_UNSUPPORTED);
     else if(r == ED_NO_SPACE) toast_post(TOAST_NO_SPACE);
@@ -145,7 +152,10 @@ void ratings_poll_ui(void){
     pthread_mutex_lock(&g_mu);
     int kind = g_toast_pending;
     g_toast_pending = TOAST_NONE;
+    int changed = g_rating_changed;
+    g_rating_changed = 0;
     pthread_mutex_unlock(&g_mu);
+    if(changed) npmenu_rating_changed();
     if(kind == TOAST_UNSUPPORTED) ui_toast(tr(MSG_UNSUPPORTED));
     else if(kind == TOAST_NO_SPACE) ui_toast(tr(MSG_NO_SPACE));
 }

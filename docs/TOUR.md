@@ -104,7 +104,7 @@ The Display > Now Playing choice sets Cover or a spinning Vinyl image. halo and 
 
 ### Now Playing menus
 
-The Options hub opens Beam (its value shows where the sound goes: This Disc or the receiver), Up Next, full-screen art, Equalizer, Song Info, Lyrics, the current Album or Artist, and Add to Playlist for a music track. For an audiobook it instead offers Chapters, Book details, Equalizer, and full-screen art. The separate context panel provides Favourites, Add to Playlist, Song Info, and Album or Artist shortcuts. The tuning panel has left and right controls for Play Mode and Equalizer, plus a Custom EQ shortcut; tap a row or arrow to make the shown choice and use Back to return.
+The Options hub opens Beam (its value shows where the sound goes: This Disc or the receiver), Up Next, full-screen art, Equalizer, Song Info, Lyrics, the current Album or Artist, and Add to Playlist for a music track. For an audiobook it instead offers Chapters, Book details, Equalizer, and full-screen art. The separate context panel provides Favourites, Rating, Add to Playlist, Song Info, and Album or Artist shortcuts. The tuning panel has left and right controls for Play Mode and Equalizer, plus a Custom EQ shortcut; tap a row or arrow to make the shown choice and use Back to return.
 
 <table>
 <tr>
@@ -115,12 +115,12 @@ The Options hub opens Beam (its value shows where the sound goes: This Disc or t
 
 ### Ratings and Engine DJ
 
-Rate the playing track from 0 to 5 stars in Now Playing > Options > Rating. Tap a star to set that rating; tap the star that matches the current rating to clear it. The row is dimmed, with a toast saying why, when there is no local file to rate: nothing playing, AirPlay Receiving, or a CUE or ISO sub-track. Ratings are kept on the Disc and are always available there.
+Rate the playing track from 0 to 5 stars in the Now Playing context panel (the three-dot icon, headed Options), on the Rating row. Tap a star to set that rating; tap the star that matches the current rating to clear it. The row is dimmed, with a toast saying why, when there is no local file to rate: nothing playing, AirPlay Receiving, or a CUE or ISO sub-track. Ratings are kept on the Disc and are always available there.
 
 Sharing with Engine DJ works only through the Engine library on the Disc's own SD card (`Engine Library/Database2/m.db`), when the Disc is used as a USB drive by Engine DJ hardware. Engine does not read rating tags from files, so diskOS writes no tags. What to expect:
 
 - Only tracks the Engine hardware has already loaded from that card get stars in Engine. A rating you give a new track on the Disc reaches Engine after the hardware has loaded that track once and the card is back in the Disc.
-- Stars set on the Engine hardware show on the Disc after the card returns. If a rating was changed on the hardware since the last sync, it wins over an older change made on the Disc.
+- Stars set on the Engine hardware show on the Disc after the card returns, including on the Rating row of the track that is playing. If a rating was changed on the hardware since the last sync, it wins over an older change made on the Disc.
 - Before its first change to the Engine library, the Disc makes a one-time backup next to it (`Engine Library/Database2/diskOS/m.db.<uuid>.bak`). The backup is about the size of `m.db`, which can be hundreds of megabytes. Without enough free space the Disc writes nothing to Engine and says so once per card session.
 - Only verified Engine library versions are written to: schema 3.0.0 to 3.0.3 (Engine DJ 4.5 and 5.x). For an unknown version, syncing pauses with a one-time message and ratings stay on the Disc until diskOS adds support.
 - The Disc's clock stamps Engine's "last edited" time for the changes it makes, so a wrong clock on the Disc gives a wrong timestamp.

@@ -8,7 +8,7 @@ Entries follow the Keep a Changelog format, with Added, Changed, and Fixed categ
 
 ### Added
 
-- Star ratings: Now Playing > Options > Rating sets 0 to 5 stars for the playing track (tap a star to
+- Star ratings: the Rating row in the Now Playing context panel (three-dot icon, headed Options) sets 0 to 5 stars for the playing track (tap a star to
   set it, tap the current star to clear it). Not available for CUE or ISO tracks or AirPlay
   Receiving. Ratings are shared with Engine DJ only through the Engine library on the Disc's own SD
   card (`Engine Library/Database2/m.db`); no tags are written to files. Only tracks the Engine

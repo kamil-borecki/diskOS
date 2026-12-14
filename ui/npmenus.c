@@ -81,6 +81,14 @@ void npmenu_set(const track_state_t *st, int playing, const void *thumb_src){
     if(rating_refusal()) rate_close();
 }
 
+void npmenu_rating_changed(void){   /* UI thread; ratings_get reads internal flash only */
+    g_rating_path[0] = 0;           /* drop the cached rating */
+    int r = g_path[0] ? ratings_get(g_path) : 0;
+    snprintf(g_rating_path, sizeof g_rating_path, "%s", g_path);
+    g_rating = r > 0 ? r : 0;
+    rating_refresh();               /* an open picker is left alone; it reads the rating when it opens */
+}
+
 /* first artist token (so "A, B" -> "A" matches the split Artists browse) */
 static void first_artist(const char *raw, char *out, int n){
     int i=0; while(raw[i] && raw[i]!=',' && raw[i]!=';' && i<n-1){ out[i]=raw[i]; i++; }
