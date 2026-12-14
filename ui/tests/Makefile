@@ -15,11 +15,21 @@ config_test: ../config.c config_test.c ../config.h
 playstate_test: ../playstate.c playstate_test.c ../playstate.h
 	$(CC) $(CFLAGS) -I.. ../playstate.c playstate_test.c -o $@
 
+# SQLite is compiled once, WITHOUT sanitizers (it is third-party and large); enginedb.c links it from later tasks.
+SQLITE_DEFS := -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_DQS=0
+sqlite3_host.o: ../sqlite3.c ../sqlite3.h
+	$(CC) -O1 -w $(SQLITE_DEFS) -c ../sqlite3.c -o $@
+
+enginedb_test: ../enginedb.c ../enginedb.h enginedb_test.c sqlite3_host.o
+	$(CC) $(CFLAGS) -I.. ../enginedb.c enginedb_test.c sqlite3_host.o -lpthread -ldl -lm -o $@
+
 .PHONY: run clean
-run: config_test playstate_test
+run: config_test playstate_test enginedb_test
 	./config_test
 	@echo "--- playstate ---"
 	./playstate_test
+	@echo "--- enginedb ---"
+	./enginedb_test
 
 clean:
-	rm -f config_test playstate_test
+	rm -f config_test playstate_test enginedb_test sqlite3_host.o
