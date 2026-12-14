@@ -164,7 +164,29 @@ NULL, write NULL).
   `ui/main.c`.
 - `docs/TOUR.md` / README: a short "Ratings and Engine DJ" note with the limits below.
 
-### Testing
+### Repo rules applied (`agents/AGENTS.md`, `CONTRIBUTING.md`)
+
+- **Verify, do not guess.** Every claim about Engine's database is checked against libdjinterop's
+  schema and Kamil's real `m.db` before code depends on it; anything not yet checked is listed as
+  unverified (Known limits). Device behaviour is confirmed on the Disc, not assumed.
+- **Explicit mappings, refuse unknown.** The schema gate is an explicit list of verified Engine
+  schema versions; an unknown version is refused, as firmware command tags are.
+- **Fail closed, log loudly.** No backup, unknown schema, card not local, any SQLite error →
+  no write. Every refusal and failure is logged with its reason to stderr, in the style of the
+  m3u import messages (`ui/musicdb.c:3295`). It is visible in `/usr/data/diskos_boot.log` when
+  `mq_ui` is launched as in `docs/DEV_WORKFLOW.md`; where stderr goes on a normal boot through
+  `src/launcher/diskos_launch.c` is unverified.
+  E/F error codes stay reserved for the installer; this feature touches only `mq_ui`.
+- **Minimal patch.** Only the UI binary changes; no image builder, boot hook, flasher or SPL
+  changes, so no reflash is needed to try it (`docs/DEV_WORKFLOW.md`).
+- **Honest limitations.** User docs state the limits below plainly.
+- **Cite file:line** in commit messages and summaries of what changed.
+- **Licensing.** New files carry `SPDX-License-Identifier: GPL-3.0-or-later`. No Engine code or
+  databases are committed; test fixtures are generated from libdjinterop's schema SQL (LGPL),
+  never from Kamil's `m.db`, which stays off the repo.
+- Commits are signed off (`git commit -s`) by Kamil if the work is ever offered upstream.
+
+## Testing
 
 - Host-side tests (plain gcc, no device) for `enginedb`: path resolution (`../` handling, odd
   characters), matching fallback, every merge branch, gate refusal, and a full pass against a
