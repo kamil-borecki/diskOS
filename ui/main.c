@@ -51,6 +51,7 @@
 #include "config.h"
 #include "lastfm.h"
 #include "scanner.h"
+#include "ratings.h"
 #include "playstate.h"
 #include "playback.h"
 #include "cast_bridge.h"
@@ -2014,6 +2015,7 @@ static void library_poll_changes(void){
     else changed = mdb_refresh_external();
     if(mdb_load_failed()){ mdb_ui_read_end(); return; }
     g_library_reload = g_library_check = 0;
+    ratings_request_sync();   /* card return, wake or finished scan: reconcile ratings with Engine */
     if(changed || recovering) library_refresh_views();
     mdb_ui_read_end();
 }
@@ -2042,6 +2044,7 @@ static void scanner_poll(lv_timer_t *t){
         else                 snprintf(b, sizeof b, "No music found");
         ui_toast(b);
     } else library_poll_changes();
+    ratings_poll_ui();
 }
 static unsigned g_play_last_gen = 0xFFFFFFFFu; static uint32_t g_play_last_tick = 0;   /* generation + tick of the last play command we sent */
 /* Is a previous play still starting? g_playing lags the stream by seconds and 0666 under it releases the local output. */
@@ -4818,6 +4821,7 @@ int main(int argc, char **argv){
                          * creates the worker - pthread_create is a memory barrier, so the worker reads
                          * the already-initialised cache (no first-init data race between the threads). */
     storage_init();
+    ratings_init();
     /* coldplug_start() now runs from sd_features_gate_cb, after the launcher publishes its verdict */
     { unsigned seed=0; FILE *r=fopen("/dev/urandom","rb"); if(r){ if(fread(&seed,1,sizeof seed,r)!=sizeof seed) seed=(unsigned)time(NULL); fclose(r);} else seed=(unsigned)time(NULL); srand(seed); }  /* seed RNG (shuffle start pos) */
     if(ui_wake_init()) { fprintf(stderr,"UI wake pipe unavailable\n"); return 1; }
