@@ -125,7 +125,10 @@ One pass:
    until the list is extended.)
 5. **Backup once per library:** if `Engine Library/Database2/diskOS/m.db.<Information.uuid>.bak`
    does not exist, copy `m.db` there (SQLite backup API or file copy with the DB closed) before
-   the first write ever. If the backup fails (space, I/O), do not write; stop.
+   the first write ever. If the backup fails (space, I/O), do not write; stop. Kamil's `m.db` is
+   about 300 MB (waveforms, beatgrids and cues live in it), so check free space (size plus a
+   margin) before copying, copy in the background, and let a USB export or shutdown interrupt the
+   copy cleanly: delete the partial file and retry on the next pass.
 6. **Pull:** read `id, path, filename, fileBytes, rating` for all tracks. Map each `path` to an
    absolute card path by resolving it against `/tmp/sdcard/Engine Library/`. Match to
    `DISKOS_RATINGS`/`SONG` rows by exact path; if none, by same file name **and** same
