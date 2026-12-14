@@ -4,6 +4,21 @@ All notable changes to diskOS are documented here.
 
 Entries follow the Keep a Changelog format, with Added, Changed, and Fixed categories where applicable.
 
+## [Unreleased]
+
+### Added
+
+- Star ratings: Now Playing > Options > Rating sets 0 to 5 stars for the playing track (tap a star to
+  set it, tap the current star to clear it). Not available for CUE or ISO tracks or AirPlay
+  Receiving. Ratings are shared with Engine DJ only through the Engine library on the Disc's own SD
+  card (`Engine Library/Database2/m.db`); no tags are written to files. Only tracks the Engine
+  hardware has already loaded from that card get stars in Engine, and a rating changed on the
+  hardware since the last sync wins over an older Disc change. Before its first change the Disc
+  makes a one-time backup of `m.db` (about its size) in `Engine Library/Database2/diskOS/`; without
+  enough free space it writes nothing to Engine and says so once. Only Engine schema 3.0.0 to 3.0.3
+  (Engine DJ 4.5 and 5.x) is written; an unknown version pauses syncing and ratings stay on the
+  Disc. See [A tour of diskOS](docs/TOUR.md#ratings-and-engine-dj).
+
 ## [1.2.3] - 2026-11-19
 
 Adds low-battery notices with a safe turn-off at empty, sort tags, featured artists as their own

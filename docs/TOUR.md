@@ -7,7 +7,7 @@ diskOS is a touch interface for the FiiO Snowsky Disc's 360x360 screen. Local pl
 ## On this page
 
 - **Getting around:** [Home](#home), [Quick Settings](#quick-settings), [Volume](#volume), [Back and Home gestures](#back-and-home-gestures), [Screensaver and screen off](#screensaver-and-screen-off).
-- **Listening:** [Now Playing](#now-playing), [Now Playing menus](#now-playing-menus), [Beam](#beam), [AirPlay Receiving](#airplay-receiving), [Up Next](#up-next), [Song Info and lyrics](#song-info-and-lyrics), [Equalizer](#equalizer).
+- **Listening:** [Now Playing](#now-playing), [Now Playing menus](#now-playing-menus), [Ratings and Engine DJ](#ratings-and-engine-dj), [Beam](#beam), [AirPlay Receiving](#airplay-receiving), [Up Next](#up-next), [Song Info and lyrics](#song-info-and-lyrics), [Equalizer](#equalizer).
 - **Your library:** [Library](#library), [Search and keyboard](#search-and-keyboard), [Favourites and History](#favourites-and-history), [Playlists](#playlists), [Books and chapters](#books-and-chapters), [Browse Files](#browse-files).
 - **Make it yours:** [Settings](#settings), [Playback](#settings-playback), [Audio](#settings-audio), [Network](#settings-network), [Display](#settings-display), [Library](#settings-library), [Controls](#settings-controls), [Battery & Power](#settings-battery--power), [Device](#settings-device), [Eight themes](#eight-themes).
 - **Network and apps:** [Wi-Fi and Bluetooth](#wi-fi-and-bluetooth), [Apps, Last.fm, and weather](#apps-lastfm-and-weather).
@@ -112,6 +112,19 @@ The Options hub opens Beam (its value shows where the sound goes: This Disc or t
 <td align="center" valign="top" width="33%"><img src="tour/now-playing-tuning.png" width="220" alt="Tuning"><br><sub>Play mode and EQ controls</sub></td>
 </tr>
 </table>
+
+### Ratings and Engine DJ
+
+Rate the playing track from 0 to 5 stars in Now Playing > Options > Rating. Tap a star to set that rating; tap the star that matches the current rating to clear it. The row is dimmed, with a toast saying why, when there is no local file to rate: nothing playing, AirPlay Receiving, or a CUE or ISO sub-track. Ratings are kept on the Disc and are always available there.
+
+Sharing with Engine DJ works only through the Engine library on the Disc's own SD card (`Engine Library/Database2/m.db`), when the Disc is used as a USB drive by Engine DJ hardware. Engine does not read rating tags from files, so diskOS writes no tags. What to expect:
+
+- Only tracks the Engine hardware has already loaded from that card get stars in Engine. A rating you give a new track on the Disc reaches Engine after the hardware has loaded that track once and the card is back in the Disc.
+- Stars set on the Engine hardware show on the Disc after the card returns. If a rating was changed on the hardware since the last sync, it wins over an older change made on the Disc.
+- Before its first change to the Engine library, the Disc makes a one-time backup next to it (`Engine Library/Database2/diskOS/m.db.<uuid>.bak`). The backup is about the size of `m.db`, which can be hundreds of megabytes. Without enough free space the Disc writes nothing to Engine and says so once per card session.
+- Only verified Engine library versions are written to: schema 3.0.0 to 3.0.3 (Engine DJ 4.5 and 5.x). For an unknown version, syncing pauses with a one-time message and ratings stay on the Disc until diskOS adds support.
+- The Disc's clock stamps Engine's "last edited" time for the changes it makes, so a wrong clock on the Disc gives a wrong timestamp.
+- Verified on one card and library so far. Other cards or Engine versions may differ; the version check and the log (lines starting `enginedb:`) are the safeguard.
 
 ### Beam
 
