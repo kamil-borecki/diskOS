@@ -115,9 +115,14 @@ One pass:
 2. If `/tmp/sdcard/Engine Library/Database2/m.db` is absent, stop. Ratings stay pending.
 3. Open it read-write, `busy_timeout` short. Do not change `journal_mode`; if a `-wal` file
    exists SQLite handles it.
-4. **Gate (fail closed):** `Information.schemaVersionMajor` ∈ {2, 3}, and `Track` has columns
-   `id`, `path`, `filename`, `fileBytes`, `rating`. Anything else → close, mark unsupported for
-   this card session, toast once, stop.
+4. **Gate (fail closed):** the `Information` schema version must be on an explicit list of
+   versions checked against a real database or libdjinterop's schema: initially 3.0.0, 3.0.1 and
+   3.0.2 (Engine DJ 4.5 and 5.x), plus whatever Kamil's card reports once verified. `Track` must
+   also have `id`, `path`, `filename`, `fileBytes`, `rating`. Anything else → close, mark
+   unsupported for this card session, toast once, stop. (Builder's call, following the repo
+   rule in `agents/AGENTS.md` to map known versions and refuse unknown ones. Trade-off: a
+   Mixstream firmware update with a new schema pauses syncing, ratings stay pending on the Disc,
+   until the list is extended.)
 5. **Backup once per library:** if `Engine Library/Database2/diskOS/m.db.<Information.uuid>.bak`
    does not exist, copy `m.db` there (SQLite backup API or file copy with the DB closed) before
    the first write ever. If the backup fails (space, I/O), do not write; stop.
@@ -125,6 +130,11 @@ One pass:
    absolute card path by resolving it against `/tmp/sdcard/Engine Library/`. Match to
    `DISKOS_RATINGS`/`SONG` rows by exact path; if none, by same file name **and** same
    `fileBytes` when that match is unique. Unmatched Engine tracks are ignored.
+   **Library identity:** the `Information.uuid` last synced is kept in `DISKOS_META`. If the
+   card's uuid differs (Engine recreated its library, or another card), every `BASE` is treated
+   as NULL and every row with `STARS > 0` as pending before merging. Disc ratings are then never
+   wiped by a fresh library's zeros, and are written only where the new library has the track
+   unrated. Builder's call.
 7. **Merge per matched track** (`E` = Engine stars = rating/20):
    - Not pending on the Disc: set `STARS = E`, `BASE = E` (insert a row only if `E > 0`).
    - Pending and `BASE` is NULL (Engine did not know the file when Kamil rated it): write the
@@ -171,6 +181,10 @@ NULL, write NULL).
   guessing, and ratings stay on the Disc.
 - Unverified until checked on Kamil's card: the exact `path` format, `0` vs `NULL` for unrated,
   journal mode, Unicode normalisation of paths.
+- Open (waiting for Kamil): whether Engine DJ Desktop ever exports tracks onto the card. If it
+  does, Engine keeps its own copies under `Engine Library/Music/`, the Disc's scanner indexes
+  them too (it skips only dot-names, `ui/scanner.c:2166`), and matching must be redesigned,
+  e.g. by excluding `Engine Library/` from the scan.
 
 ## Left to the builder
 
