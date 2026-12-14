@@ -1,6 +1,6 @@
 # Star ratings on the Disc, shared with Engine DJ
 
-Status: draft for approval · 2026-12-14 · fork of b0hemia/diskOS (1.2.3)
+Status: for approval · 2026-12-14 · kamil-borecki/diskOS, branch `star-ratings` (base diskOS 1.2.3)
 
 ## Intent
 
@@ -51,7 +51,7 @@ a set happens while listening, not later at a computer.
 - Creating Engine `Track` rows. Only rows Engine itself created are updated.
 - Half stars, Song Info display, "rated" library views or smart lists (possible later).
 - Ratings for CUE/ISO sub-tracks (Engine rates files, not sub-tracks).
-- Syncing with Engine DJ Desktop on a computer (Engine's own drive sync covers that).
+- Engine DJ Desktop on a computer. Kamil does not use it; the card goes straight into the Mixstream.
 - Upstreaming to b0hemia/diskOS (the fork should stay clean enough that a PR stays possible).
 
 ## Anti-goals (failure even if it "works")
@@ -181,10 +181,13 @@ NULL, write NULL).
   guessing, and ratings stay on the Disc.
 - Unverified until checked on Kamil's card: the exact `path` format, `0` vs `NULL` for unrated,
   journal mode, Unicode normalisation of paths.
-- Open (waiting for Kamil): whether Engine DJ Desktop ever exports tracks onto the card. If it
-  does, Engine keeps its own copies under `Engine Library/Music/`, the Disc's scanner indexes
-  them too (it skips only dot-names, `ui/scanner.c:2166`), and matching must be redesigned,
-  e.g. by excluding `Engine Library/` from the scan.
+- Kamil does not use Engine DJ Desktop: every track in the card's Engine library was added on the
+  Mixstream from his own folders, so Engine paths point at the files the Disc plays and Engine
+  keeps no copies on the card. As a guard, matching ignores any Disc file under
+  `Engine Library/` (the scanner skips only dot-names, `ui/scanner.c:2166`).
+- The first step of the build is checking a copy of Kamil's real `m.db` (taken over SSH in Debug
+  Mode when the first build is deployed, or via USB Storage). The matching code is finalised only
+  after that check.
 
 ## Left to the builder
 
