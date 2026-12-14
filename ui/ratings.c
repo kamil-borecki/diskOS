@@ -16,6 +16,7 @@
 #include "scanner.h"
 #include "screens.h"    /* ui_toast */
 #include "i18n.h"
+#include "ui_wake.h"
 
 #define RATINGS_DISC_DB   "/usr/data/fiio/db/song.db"
 #define RATINGS_DEBOUNCE_MS 2000
@@ -51,12 +52,15 @@ static const char *result_name(ed_result r){
 /* Queue a toast at most once per card session (media generation). Worker thread. */
 static void toast_post(int kind){
     uint64_t gen = sd_io_media_generation();
+    int queued = 0;
     pthread_mutex_lock(&g_mu);
     if(!(g_toast_gen_valid[kind] && g_toast_gen[kind] == gen)){
         g_toast_gen_valid[kind] = 1; g_toast_gen[kind] = gen;
         g_toast_pending = kind;
+        queued = 1;
     }
     pthread_mutex_unlock(&g_mu);
+    if(queued) ui_notify(UI_WAKE_RATINGS);   /* outside g_mu; the main loop calls ratings_poll_ui() */
 }
 
 /* One pass. Returns without touching g_mu. Worker thread only. */

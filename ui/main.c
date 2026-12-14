@@ -155,7 +155,7 @@ static void draw_set_dark(int dark){
 }
 static int g_library_check = 0, g_library_reload = 0, g_library_refreshing = 0;
 void ui_library_check(void){ if(!g_library_refreshing) g_library_check = 1; }
-static void wake_backlight(int v){ ui_library_check(); ui_backlight(v); }   /* a wake's light: held by ui_backlight while dark */
+static void wake_backlight(int v){ ui_library_check(); ratings_request_sync(); ui_backlight(v); }   /* a wake's light: held by ui_backlight while dark */
 void albumwall_poll_sync(int lit);
 static lv_obj_t   *g_dbgdot = NULL;
 static int         g_dbg = 0;          /* show tap dot (only if /usr/data/touch_dbg) */
@@ -1346,6 +1346,7 @@ static void storage_resume_local(void){
     atomic_store(&g_sd_writable, 1); g_sd_phase = SD_LOCAL; g_source_mode = g_sd_return_mode;
     g_sd_reissue = 0;
     ui_library_check();
+    ratings_request_sync();   /* card returned from export */
     albumwall_prewarm_seed();
     fprintf(stderr, "storage: local mount confirmed; SD readers and artwork cache resumed\n"); fflush(stderr);
 }
@@ -1358,7 +1359,10 @@ static void storage_tick(lv_timer_t *t){
     }
     if(g_sd_phase == SD_LOCAL){
         if(!sd_io_allowed() && storage_media_local()){
-            if(sd_io_resume() && mdb_total_song_count() == 0 && !mdb_load_failed()) scanner_start();
+            if(sd_io_resume()){   /* boot and card re-insert */
+                ratings_request_sync();
+                if(mdb_total_song_count() == 0 && !mdb_load_failed()) scanner_start();
+            }
         }
         return;
     }
@@ -2015,13 +2019,13 @@ static void library_poll_changes(void){
     else changed = mdb_refresh_external();
     if(mdb_load_failed()){ mdb_ui_read_end(); return; }
     g_library_reload = g_library_check = 0;
-    ratings_request_sync();   /* card return, wake or finished scan: reconcile ratings with Engine */
     if(changed || recovering) library_refresh_views();
     mdb_ui_read_end();
 }
 static void scanner_poll(lv_timer_t *t){
     (void)t;
     if(scanner_take_finished()){
+        ratings_request_sync();   /* any scan outcome: reconcile ratings with Engine */
         int oc = scanner_outcome();
         /* Preserve a commit across a newer running scan or unavailable SD. */
         if(scanner_take_committed()) g_library_reload = 1;
@@ -2044,7 +2048,6 @@ static void scanner_poll(lv_timer_t *t){
         else                 snprintf(b, sizeof b, "No music found");
         ui_toast(b);
     } else library_poll_changes();
-    ratings_poll_ui();
 }
 static unsigned g_play_last_gen = 0xFFFFFFFFu; static uint32_t g_play_last_tick = 0;   /* generation + tick of the last play command we sent */
 /* Is a previous play still starting? g_playing lags the stream by seconds and 0666 under it releases the local output. */
@@ -5031,6 +5034,7 @@ int main(int argc, char **argv){
     for(;;){
         delivery=ui_wake_topics(delivery|ui_wake_take());
         if(delivery&UI_WAKE_SCAN){scanner_poll(NULL);delivery&=~UI_WAKE_SCAN;}
+        if(delivery&UI_WAKE_RATINGS){ratings_poll_ui();delivery&=~UI_WAKE_RATINGS;}
         if(delivery&UI_WAKE_NAMES){dnui_deliver();delivery&=~UI_WAKE_NAMES;}
         if((delivery&(UI_WAKE_IPC|UI_WAKE_STILL)) ||
            (custom_still_waiting() && (int32_t)(lv_tick_get()-still_due)>=0)){
