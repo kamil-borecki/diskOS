@@ -251,19 +251,20 @@ Library > Playlists lists saved playlists with song counts. Tap New Playlist and
 
 #### Engine DJ playlists
 
-When the card has an Engine library (`Engine Library/Database2/m.db`), its playlists appear in Library > Playlists after your own, and follow Engine automatically. The first import follows Engine's order; a list added later in Engine appears after the earlier ones, and a list Engine recreates moves to the end. They are read-only on the Disc and Engine is only read:
+When the card has an Engine library (`Engine Library/Database2/m.db`), its playlists appear in Library > Playlists and follow Engine automatically. Library > Playlists is ordered by when each playlist was added, so after the first import the Engine lists follow the ones you already had, in Engine's order; a list added later in Engine comes after the earlier ones, a list Engine recreates moves to the end, and a playlist you create after the import comes after all of them. They are read-only on the Disc and Engine is only read:
 
 - Names: a playlist inside folders is named by its folder path, root first, joined with ` / ` (for example `Sets / Warmup`), because the Disc has no folders. An empty title reads `Untitled`. Names are cut to 159 bytes. A name that another Engine list also has gets ` (2)`, ` (3)` and so on; a name that one of your own or a stock playlist already has (any letter case) gets ` (Engine)` added, and your playlist is left alone.
 - Read-only: the playlist menu offers Export to SD only, holding a song shows "Engine playlists are read-only" and removes nothing, and the Add to Playlist picker does not list Engine playlists. Library > Playlists does list them.
-- Updates: the Disc reads Engine after the card returns, after a scan, and when the Disc wakes, together with the ratings sync. New, changed, renamed and deleted Engine lists are applied in small steps while you keep using the Disc, and "Engine playlists updated" is shown once when something changed. A list that Engine has emptied, or whose tracks are all gone from this card, is deleted on the Disc. A list renamed or moved to another folder with the same tracks is only renamed.
-- No changes are made while beaming (playback not on the Disc), while a scan runs, or if the card changes midway; the next trigger plans again. A list whose screen is open is skipped until the next trigger.
+- Updates: the Disc reads Engine at start-up, when it wakes, when the card returns, at the end of a scan, and after a rating is set on the Disc, together with the ratings sync (a read of an unchanged library stops early). New, changed, renamed and deleted Engine lists are applied in small steps while you keep using the Disc, and "Engine playlists updated" is shown once when something changed. A list that Engine has emptied, or whose tracks are all gone from this card, is deleted on the Disc. A list renamed or moved to another folder with the same tracks is only renamed.
+- No changes are made while beaming (playback not on the Disc), while a scan runs, or if the card changes midway; the next trigger plans again. A list whose screen is open is not touched: one that has not been started is skipped until the next trigger, and one already being refilled waits until you leave its screen. If the Disc cannot write to its database for a moment, the update stops and is requested again, up to three times in a row. An update that is interrupted (a scan starts, the card changes, or you start beaming) can leave a list partly filled until the next update, which replaces it.
 
 Limits:
 
 - Only tracks on this card that the Disc has scanned are included; entries from another Engine library are skipped.
 - Folders are flattened into names; smart lists are not read.
 - A change made on the Disc to an Engine playlist (such as its songs or its name) is replaced the next time that list changes in Engine.
-- Playlists the Disc did not import from Engine, yours and the stock ones, are never changed.
+- Playlists the Disc did not import from Engine, yours and the stock ones, are never changed by this import. If you delete an Engine list in the stock player's own screens, the Disc forgets that the list was Engine's and recreates it at the next Engine or library change; a playlist you create there afterwards is treated as your own, not as an Engine list.
+- A playlist of your own that you later name like an Engine list shares that name until the next Engine or library change, when the Engine list gets ` (Engine)`.
 - Only known Engine library versions are read, as for ratings. Playlists only read Engine and need no backup, so they keep updating while ratings wait for a backup or after a ratings error. No playlist changes are made when the card has no Engine library or an unsupported one, while the library is busy, or when Engine's playlist tables cannot be read. The log lines start with `engineplaylists:`.
 
 <table>

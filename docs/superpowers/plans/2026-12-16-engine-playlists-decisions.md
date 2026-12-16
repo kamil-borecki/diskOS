@@ -26,17 +26,29 @@ Plan: `docs/superpowers/plans/2026-12-16-engine-playlists.md`. Branch `star-rati
 - SQL errors logged as "out of memory" in epl_prepare readers.
 - ed_stamp_now overflow unlogged.
 - Depth > 32 children logged with the wrong reason.
-- `seen` never checked in the tree walk (a Playlist id 0 would duplicate lists).
-- Chain-before-filter, sibling order and "no stamp when ops" untested.
+- `seen` never checked in the tree walk (a Playlist id 0 would duplicate lists). Fixed, see Final review fixes.
+- Chain-before-filter, sibling order and "no stamp when ops" untested. Fixed, see Final review fixes.
 - Identity NAME stored untrimmed vs trimmed PLAYLIST_INFO.
 - Create can orphan an Engine playlist if planning ever overlapped an apply (serialized by epl_ui_busy).
 - Unlogged refusals in mdb_engine_playlist_delete and the picker query.
 - Stamp written on the tick after the last unit without a gate check.
-- SKIP_OP and busy-skip are not logged.
+- SKIP_OP and busy-skip are not logged. Fixed, see Final review fixes.
+
+## Final review fixes
+
+1. Stale identity after a stock-side delete: registry step -1 now deletes the `DISKOS_ENGINE_PLAYLISTS` rows of the playlists it drops (before the `DISKOS_PL_SYNCED` delete, checked), and step 1 deletes any identity row with an adopted id (checked); the no-change fast path is intact (ui/musicdb.c, `mdb_playlist_sync_registry`).
+2. Playlist row with id 0: `walk()` skips a child with `seen` set or id 0 and logs the id-0 skip once (ui/engineplaylists.c); `mdb_engine_playlist_create` refuses when (uuid, list_id) already has an identity row whose PID is in PLAYLIST_INFO (ui/musicdb.c). Test `prepare_id0_row_ignored` (fails without the fix).
+3. Fill slices: `mdb_playlist_add_paths` is replaced by `mdb_engine_playlist_add_paths` (Engine playlists only, one SAVEPOINT, no `PL_NODUP`, no index added); `epl_prepare` de-duplicates each list's Disc paths keeping the first, O(n log n). Host benchmark (SQLite 3 host build, SONG 15,000 rows indexed on PATH, 200-entry slice, best of 5): with `PL_NODUP` 3.2 / 38.2 / 75.3 ms at 0 / 6,000 / 13,000 existing rows; without it 1.5 / 1.6 / 1.8 ms. Test `prepare_dedups_paths`.
+4. Media generation is read right after `sd_io_begin()` succeeds in `run_pass` and assigned to the plan (ui/ratings.c). Ruling 9 is closed.
+5. Tests added: `prepare_id0_row_ignored`, `prepare_chain_before_filter`, `prepare_sibling_order_by_next`, `prepare_no_stamp_with_ops`, `prepare_dedups_paths`, `chain_large`.
+6. Logging: one `engineplaylists:` line when an op is skipped for an open view, one when the worker skips planning because an apply is busy; after an apply stops because a unit failed its retries, `ratings_request_sync()` is called (not after beaming, scan or media-change stops; at most 3 times in a row, reset when an apply completes, so a failure that repeats cannot loop).
+7. Open view mid-fill: an op that has already created or cleared its playlist waits (does nothing that tick, logged once) instead of being skipped; an op not yet started is still skipped.
+8. `epl_chain_order` is O(n log n) (sort by next, binary search for the predecessor); same contract, existing chain tests unchanged, plus `chain_large` (5,000 items).
+9. TOUR and CHANGELOG: lists are ordered by when they were added; the Decision 10 limit; an interrupted update can leave a list partly filled; triggers are start-up, wake, card return, end of a scan and a rating set on the Disc (ui/main.c:158, :1349, :1363, :2028; ui/ratings.c `ratings_set`); the "never changed" claim now says by this import and describes the stock-side delete.
 
 ## Verification evidence
 
-- Host tests (`ui/tests`, ASan/UBSan): `engineplaylists_test` 34/34, `enginedb_test` 56/56. (`config_test` fails `failed_persist_retry` when run as root here, a read-only-directory assertion; unrelated to this feature.)
+- Host tests (`ui/tests`, ASan/UBSan): `engineplaylists_test` 40/40 (34 before the final review fixes), `enginedb_test` 56/56. (`config_test` fails `failed_persist_retry` when run as root here, a read-only-directory assertion; unrelated to this feature.)
 - Real-library check, 2026-12-16, on a read-only copy of Kamil's `m.db` in a scratch directory outside the repo (SONG built from every Engine path starting with `../`; no titles or paths recorded here):
   - First `epl_prepare`: ED_OK; 162 CREATE, 0 REPLACE, 0 RENAME, 0 DELETE; 12911 paths; largest list 3666; 0 names with an ` (Engine)` or ` (k)` suffix.
   - Summary log line: `lists 162, entries 12911, foreign 7, unmatched 0, ops 162/0/0/0`.
@@ -58,3 +70,5 @@ Not run by the builder. Results to be filled in; measured numbers are empty.
   6. On the Mixstream: rename one list, add a track to another, delete a third. With the card back, all three changes show and the deleted one is gone. Result: ______
   7. His own playlists are unchanged (names and songs). Result: ______
   8. With Beam on, nothing is applied; after returning to Local and a wake, the changes are applied. Result: ______
+  9. In the stock UI delete an Engine list, create a stock list, return to diskOS: the new stock list is not read-only and appears in Add to Playlist. Result: ______
+  10. Record the first-import time on the device for all lists (a shipping gate, not only Task 1's single list). Result: ______
