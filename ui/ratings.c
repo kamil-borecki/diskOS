@@ -91,7 +91,7 @@ static void run_pass(void){
     sd_io_end();
     fprintf(stderr, "ratings: pass %s (pulled %d, written %d, engine won %d, unmatched %d)\n",
             result_name(r), st.pulled, st.written, st.engine_won, st.unmatched);
-    if(st.pulled > 0 || st.engine_won > 0){
+    if(st.pulled > 0 || st.engine_won > 0 || st.metadata_changed){
         pthread_mutex_lock(&g_mu);
         g_rating_changed = 1;
         pthread_mutex_unlock(&g_mu);

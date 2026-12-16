@@ -15,6 +15,7 @@
 #include "receiver_progress.h"
 #include "wifi.h"
 #include "playback.h"
+#include "enginedb.h"
 #include "musicdb.h"   /* persistent per-song accent cache */
 #include "ratings.h"
 #include "stars.h"
@@ -82,6 +83,7 @@ static lv_obj_t *sleep_icon;
 static int g_np_rating, g_np_have, g_rating_px, g_rating_py;
 static char g_np_curpath[TRACK_PATH_MAX];
 static char g_np_rating_path[TRACK_PATH_MAX];
+static char g_np_engine_meta[48];  /* cached BPM and Camelot, refreshed with ratings */
 static lv_obj_t *btn_mode;
 static lv_obj_t *mode_icon;
 static lv_obj_t *mode_one;
@@ -1108,6 +1110,7 @@ static void np_rating_refresh(const char *path, int have, int force)
 {
     if(!have || !path || !path[0]){
         g_np_rating_path[0] = 0;
+        g_np_engine_meta[0] = 0;
         np_rating_paint(0, 0);
         return;
     }
@@ -1115,6 +1118,17 @@ static void np_rating_refresh(const char *path, int have, int force)
         snprintf(g_np_rating_path, sizeof g_np_rating_path, "%s", path);
         int rating = ratings_get(path);
         g_np_rating = rating > 0 ? rating : 0;
+        g_np_engine_meta[0] = 0;
+        if(playback_source() == PB_SRC_LOCAL && !ui_view_is_book(path)){
+            double bpm; int key;
+            if(mdb_engine_track_get(path, &bpm, &key)){
+                const char *camelot = ed_camelot_key(key);
+                if(bpm > 0 && camelot[0])
+                    snprintf(g_np_engine_meta, sizeof g_np_engine_meta, "%.1f BPM  \xC2\xB7  %s", bpm, camelot);
+                else if(bpm > 0) snprintf(g_np_engine_meta, sizeof g_np_engine_meta, "%.1f BPM", bpm);
+                else snprintf(g_np_engine_meta, sizeof g_np_engine_meta, "%s", camelot);
+            }
+        }
     }
     np_rating_paint(g_np_rating, 1);
 }
@@ -1167,10 +1181,10 @@ static void beam_refresh(void)
 }
 /* The status line ("Beaming to X" / "Paused - X") sits in the album label: in the accent colour (a state style, so every theme's own colour comes
  * back when the session ends), and shown even where a theme hides the album line (the theme parks the label where the line fits). */
-static void album_beam_style(int on, int book)
+static void album_beam_style(int on, int book, int analysis)
 {
     if(!album) return;
-    int visible = on || (book && lv_label_get_text(album)[0]);
+    int visible = on || analysis || (book && lv_label_get_text(album)[0]);
     if(g_album_hid && visible == lv_obj_has_flag(album, LV_OBJ_FLAG_HIDDEN)){
         if(visible) lv_obj_remove_flag(album, LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(album, LV_OBJ_FLAG_HIDDEN);
     }
@@ -3027,7 +3041,7 @@ static void receiver_view_tick(lv_timer_t *timer){
         if(active){
             ui_np_close_overlays(); ui_np_fsart_close();
             g_track_dur = 0; g_seek_on = g_seek_cand = g_scrubbing = 0;
-            g_seek_hold_until = 0; g_np_curpath[0] = 0; g_np_rating_path[0] = 0;
+            g_seek_hold_until = 0; g_np_curpath[0] = 0; g_np_rating_path[0] = 0; g_np_engine_meta[0] = 0;
             if(screen_current() == SCR_WORKMODE) screen_show(SCR_NOWPLAYING);
         } else { g_art_force = 1; receiver_shared_sync(NULL, 0); return; }
     }
@@ -3673,7 +3687,7 @@ void ui_update(const track_state_t *st)
         set_label_text_changed(artist, st && st->path_unavailable ? "Path too long" : "");
         set_label_text_changed(album, "");
         if(album_pos) set_label_text_changed(album_pos, "");
-        album_beam_style(0, 0);
+        album_beam_style(0, 0, 0);
         set_label_text_changed(t_elapsed, "0:00");
         set_label_text_changed(t_remain, "0:00");
         ui_pp_glyph(btn_pp, 0);
@@ -3700,6 +3714,8 @@ void ui_update(const track_state_t *st)
         fsart_refresh_text();
         if(fsart_source != playback_source() || strcmp(fsart_path, st->path) != 0){ copy_cstr(fsart_path, sizeof fsart_path, st->path); fsart_reload_img(); }
     }
+    snprintf(g_np_curpath, sizeof g_np_curpath, "%s", st->path);
+    np_rating_refresh(st->path, 1, 0);
     /* Secondary line. For a BOOK it shows the current chapter (an album tag is meaningless for an
      * audiobook, and the all-songs queue position is noise); for music it's the album, carrying the
      * track position as "Album [U+00B7] N/M". */
@@ -3724,14 +3740,22 @@ void ui_update(const track_state_t *st)
                 else            snprintf(ab, sizeof ab, "%s", st->playing_num);
             } else ab[0] = '\0';
         }
+        /* Analysis first so it survives album-name truncation. Themes hiding
+         * albums display only the analysis in their existing status strip. */
+        int analysis = !beaming && playback_source() == PB_SRC_LOCAL &&
+                       !ui_view_is_book(st->path) && g_np_engine_meta[0];
+        if(analysis){
+            char with_meta[sizeof ab];
+            if(g_album_hid || !ab[0]) snprintf(with_meta, sizeof with_meta, "%s", g_np_engine_meta);
+            else snprintf(with_meta, sizeof with_meta, "%s  \xC2\xB7  %.*s", g_np_engine_meta,
+                          (int)(sizeof with_meta - strlen(g_np_engine_meta) - 7), ab);
+            snprintf(ab, sizeof ab, "%s", with_meta);
+        }
         metadata_changed |= set_label_text_changed(album, ab);
-        album_beam_style(beaming, ui_view_is_book(st->path));
+        album_beam_style(beaming, ui_view_is_book(st->path), analysis);
         if(pos_own_line) set_label_text_changed(album_pos, pos_text);
     }
     if(metadata_changed) indic_stack_fit(title, artist, album);
-    snprintf(g_np_curpath, sizeof g_np_curpath, "%s", st->path);
-    np_rating_refresh(st->path, 1, 0);
-
     /* Audiobook transport: -15/+30 skips instead of track prev/next, and no shuffle or rating
      * (they make no sense for a book; the freed space is reserved for the sleep control later). */
     {

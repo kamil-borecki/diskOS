@@ -100,7 +100,33 @@ ed_decision ed_merge(int pending, int base, int disc_stars, int engine_stars){
 const char ED_DISC_DDL[] =
     "CREATE TABLE IF NOT EXISTS DISKOS_RATINGS(PATH TEXT PRIMARY KEY, STARS INTEGER NOT NULL, "
     "BASE INTEGER, PENDING INTEGER NOT NULL DEFAULT 0, UPDATED_AT INTEGER NOT NULL);"
-    "CREATE TABLE IF NOT EXISTS DISKOS_ENGINE_META(K TEXT PRIMARY KEY, V TEXT NOT NULL);";
+    "CREATE TABLE IF NOT EXISTS DISKOS_ENGINE_META(K TEXT PRIMARY KEY, V TEXT NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS DISKOS_ENGINE_TRACK_META(PATH TEXT PRIMARY KEY, BPM REAL, MUSICAL_KEY INTEGER);";
+
+const char *ed_camelot_key(int key){
+    /* Engine's ordering is the circle of fifths, starting with C / Am. */
+    static const char *const keys[] = {
+        "8B", "8A", "9B", "9A", "10B", "10A", "11B", "11A", "12B", "12A",
+        "1B", "1A", "2B", "2A", "3B", "3A", "4B", "4A", "5B", "5A",
+        "6B", "6A", "7B", "7A"
+    };
+    return key >= 0 && key < 24 ? keys[key] : "";
+}
+
+int ed_track_meta_get(sqlite3 *disc, const char *path, double *bpm, int *key){
+    *bpm = 0; *key = -1;
+    sqlite3_stmt *st;
+    if(!disc || !path || sqlite3_prepare_v2(disc,
+        "SELECT BPM,MUSICAL_KEY FROM DISKOS_ENGINE_TRACK_META WHERE PATH=?1;", -1, &st, NULL) != SQLITE_OK) return 0;
+    sqlite3_bind_text(st, 1, path, -1, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(st);
+    if(rc == SQLITE_ROW){
+        *bpm = sqlite3_column_double(st, 0);
+        if(sqlite3_column_type(st, 1) != SQLITE_NULL) *key = sqlite3_column_int(st, 1);
+    }
+    sqlite3_finalize(st);
+    return rc == SQLITE_ROW;
+}
 
 int ed_rating_get(sqlite3 *disc, const char *path){
     if(!disc || !path){ fprintf(stderr, "enginedb: rating_get: %s\n", !disc ? "no database" : "no path"); return -1; }
@@ -278,6 +304,7 @@ enum { ACT_NONE = 0, ACT_SYNC, ACT_PULL, ACT_WON, ACT_INSERT };
 
 typedef struct {        /* an Engine Track row whose path resolves onto the card */
     int64_t id, bytes, raw;   /* raw = rating as stored */
+    double bpm; int key;      /* 0 BPM / key -1 = absent */
     char *path, *name;        /* resolved card path; file name for the fallback */
     int disc;                 /* index into the Disc rows; -1 unmatched, -2 ambiguous (no fallback) */
     int fb;                   /* matched by the name+size fallback */
@@ -358,7 +385,7 @@ typedef struct {
     char uuid[ED_UUID_MAX], mtime[48], size[32], fp[48], last[32];   /* as stored by the last completed pass */
     char fp_now[48];          /* the Disc library fingerprint now: SONG COUNT(*), MAX(ID) */
     int64_t last_at;          /* last_pass_at, valid when last_ok */
-    int last_ok;
+    int last_ok, track_meta_ok;
     int fresh;                /* a pending row rated at or after the last pass (or no usable last_pass_at) */
 } ed_meta;
 
@@ -374,6 +401,7 @@ static ed_result read_meta(sqlite3 *d, ed_meta *m){
         else if(!strcmp(k, "engine_mtime")) snprintf(m->mtime, sizeof m->mtime, "%s", v);
         else if(!strcmp(k, "engine_size")) snprintf(m->size, sizeof m->size, "%s", v);
         else if(!strcmp(k, "disc_fingerprint")) snprintf(m->fp, sizeof m->fp, "%s", v);
+        else if(!strcmp(k, "track_meta_version")) m->track_meta_ok = !strcmp(v, "1");
         else if(!strcmp(k, "last_pass_at")) snprintf(m->last, sizeof m->last, "%s", v);
     }
     if(rc != SQLITE_DONE){ ed_result r = sq_fail(d, rc, "read DISKOS_ENGINE_META"); sqlite3_finalize(st); return r; }
@@ -498,7 +526,19 @@ static int data_version(sqlite3 *db, int64_t *out){
 static ed_result load_engine(ed_pass *p, const char *root){
     sqlite3_stmt *st;
     size_t cap = 0;
-    int rc = sqlite3_prepare_v2(p->eng, "SELECT id, path, filename, fileBytes, rating FROM Track;", -1, &st, NULL);
+    /* Optional analysis columns: older or minimal databases still sync ratings. */
+    const char *const cols[] = { "bpmAnalyzed", "bpm", "key", "isAnalyzed" };
+    const char *expr[4], *missing = NULL;
+    int rc;
+    for(int i = 0; i < 4; i++){
+        int h = has_cols(p->eng, "PRAGMA table_info(Track);", cols + i, 1, &missing, &rc);
+        if(h < 0) return sq_fail(p->eng, rc, "read Engine analysis columns");
+        expr[i] = h ? cols[i] : "NULL";
+    }
+    char sql[256];
+    snprintf(sql, sizeof sql, "SELECT id,path,filename,fileBytes,rating,%s,%s,%s,%s FROM Track;",
+             expr[0], expr[1], expr[2], expr[3]);
+    rc = sqlite3_prepare_v2(p->eng, sql, -1, &st, NULL);
     if(rc != SQLITE_OK) return sq_fail(p->eng, rc, "read Engine Track");
     char buf[ED_PATH_MAX];
     while((rc = sqlite3_step(st)) == SQLITE_ROW){
@@ -514,6 +554,17 @@ static ed_result load_engine(ed_pass *p, const char *root){
         e->id = sqlite3_column_int64(st, 0);
         e->bytes = sqlite3_column_int64(st, 3);
         e->raw = sqlite3_column_int64(st, 4);
+        e->key = -1;
+        double bpm = sqlite3_column_double(st, 5);
+        if(!(bpm > 0 && bpm <= 1000)) bpm = sqlite3_column_double(st, 6);
+        if(bpm > 0 && bpm <= 1000) e->bpm = bpm;
+        /* An explicit not-analysed flag prevents a default zero key becoming C major. */
+        if(sqlite3_column_type(st, 8) == SQLITE_NULL || sqlite3_column_int(st, 8)){
+            if(sqlite3_column_type(st, 7) == SQLITE_INTEGER){
+                int64_t k = sqlite3_column_int64(st, 7);
+                if(k >= 0 && k < 24) e->key = (int)k;
+            }
+        }
         e->disc = -1; e->target = -1;
         p->ne++;
     }
@@ -736,6 +787,70 @@ out:
     return r;
 }
 
+/* Store only unambiguous Engine matches, in the Disc DB. The temporary snapshot
+ * makes removals cheap and avoids rewriting unchanged rows on every rating sync. */
+static ed_result track_meta_write(ed_pass *p, int *changed){
+    int rc = sqlite3_exec(p->disc,
+        "CREATE TEMP TABLE ENGINE_TRACK_SNAPSHOT(PATH TEXT PRIMARY KEY,BPM REAL,MUSICAL_KEY INTEGER);",
+        0, 0, 0);
+    if(rc != SQLITE_OK) return sq_fail(p->disc, rc, "create analysis snapshot");
+    sqlite3_stmt *st;
+    rc = sqlite3_prepare_v2(p->disc, "INSERT INTO ENGINE_TRACK_SNAPSHOT VALUES(?1,?2,?3);", -1, &st, NULL);
+    if(rc != SQLITE_OK) return sq_fail(p->disc, rc, "prepare analysis snapshot");
+    for(size_t i = 0; i < p->ne; i++){
+        const ed_erow *e = &p->er[i];
+        if(e->disc < 0 || (!e->bpm && e->key < 0)) continue;
+        sqlite3_bind_text(st, 1, p->dr[e->disc].path, -1, SQLITE_STATIC);
+        if(e->bpm) sqlite3_bind_double(st, 2, e->bpm); else sqlite3_bind_null(st, 2);
+        if(e->key >= 0) sqlite3_bind_int(st, 3, e->key); else sqlite3_bind_null(st, 3);
+        rc = sqlite3_step(st);
+        if(rc != SQLITE_DONE){ sqlite3_finalize(st); return sq_fail(p->disc, rc, "fill analysis snapshot"); }
+        sqlite3_reset(st);
+    }
+    sqlite3_finalize(st);
+    rc = sqlite3_exec(p->disc,
+        "DELETE FROM DISKOS_ENGINE_TRACK_META WHERE PATH NOT IN (SELECT PATH FROM ENGINE_TRACK_SNAPSHOT);",
+        0, 0, 0);
+    if(rc != SQLITE_OK) return sq_fail(p->disc, rc, "remove stale analysis");
+    *changed = sqlite3_changes(p->disc) > 0;
+    rc = sqlite3_exec(p->disc,
+        "INSERT INTO DISKOS_ENGINE_TRACK_META SELECT * FROM ENGINE_TRACK_SNAPSHOT WHERE 1 "
+        "ON CONFLICT(PATH) DO UPDATE SET BPM=excluded.BPM,MUSICAL_KEY=excluded.MUSICAL_KEY "
+        "WHERE BPM IS NOT excluded.BPM OR MUSICAL_KEY IS NOT excluded.MUSICAL_KEY;", 0, 0, 0);
+    if(rc != SQLITE_OK) return sq_fail(p->disc, rc, "update analysis");
+    *changed |= sqlite3_changes(p->disc) > 0;
+    return ED_OK;
+}
+
+/* Once a library disappears or is found unsupported, never show its old analysis.
+ * Invalidate the version marker so reinserting the same library forces a refresh. */
+static ed_result track_meta_clear(sqlite3 *d, ed_stats *stats){
+    int rc = sqlite3_exec(d, "BEGIN IMMEDIATE;", 0, 0, 0);
+    if(rc != SQLITE_OK) return sq_fail(d, rc, "begin analysis clear");
+    sqlite3_stmt *st;
+    rc = sqlite3_prepare_v2(d, "SELECT EXISTS(SELECT 1 FROM DISKOS_ENGINE_TRACK_META) OR "
+        "EXISTS(SELECT 1 FROM DISKOS_ENGINE_META WHERE K='track_meta_version');", -1, &st, NULL);
+    if(rc == SQLITE_OK){
+        rc = sqlite3_step(st);
+        int needed = rc == SQLITE_ROW && sqlite3_column_int(st, 0);
+        sqlite3_finalize(st);
+        if(rc == SQLITE_ROW && !needed){
+            sqlite3_exec(d, "ROLLBACK;", 0, 0, 0);
+            return ED_OK;
+        }
+    }
+    if(rc != SQLITE_ROW){
+        sqlite3_exec(d, "ROLLBACK;", 0, 0, 0);
+        return sq_fail(d, rc, "check stale analysis");
+    }
+    rc = sqlite3_exec(d, "DELETE FROM DISKOS_ENGINE_TRACK_META;", 0, 0, 0);
+    int changed = sqlite3_changes(d) > 0;
+    if(rc == SQLITE_OK) rc = sqlite3_exec(d, "DELETE FROM DISKOS_ENGINE_META WHERE K='track_meta_version';COMMIT;", 0, 0, 0);
+    if(rc != SQLITE_OK){ sqlite3_exec(d, "ROLLBACK;", 0, 0, 0); return sq_fail(d, rc, "clear analysis"); }
+    stats->metadata_changed = changed;
+    return ED_OK;
+}
+
 /* Upsert n pairs kv[2i] = kv[2i+1] into DISKOS_ENGINE_META. */
 static ed_result meta_write(sqlite3 *d, const char *const *kv, int n){
     sqlite3_stmt *st;
@@ -783,13 +898,15 @@ static ed_result write_pass(ed_pass *p, const ed_config *cfg, int newlib, const 
 #endif
     int rc = sqlite3_exec(p->disc, "BEGIN IMMEDIATE;", 0, 0, 0);
     if(rc != SQLITE_OK) return sq_fail(p->disc, rc, "begin song.db write");
-    int n = 0, pulled = 0, won = 0, changed = 0;
+    int n = 0, pulled = 0, won = 0, changed = 0, metadata_changed = 0;
     char now[32], mt[48] = "", sz[32] = "";
     snprintf(now, sizeof now, "%lld", (long long)cfg->now);
     if(nw && (r = engine_update(p, dv0, &n)) != ED_OK) goto fail;
     if((r = disc_rows(p, cfg, newlib, &pulled, &won, &changed)) != ED_OK) goto fail;
-    const char *kv[] = { "engine_uuid", uuid, "disc_fingerprint", changed ? "" : fp, "last_pass_at", now };
-    if((r = meta_write(p->disc, kv, 3)) != ED_OK) goto fail;
+    if((r = track_meta_write(p, &metadata_changed)) != ED_OK) goto fail;
+    const char *kv[] = { "engine_uuid", uuid, "disc_fingerprint", changed ? "" : fp, "last_pass_at", now,
+                         "track_meta_version", "1" };
+    if((r = meta_write(p->disc, kv, 4)) != ED_OK) goto fail;
     if(nw){
         rc = sqlite3_exec(p->eng, "COMMIT;", 0, 0, 0);
         if(rc != SQLITE_OK){ r = sq_fail(p->eng, rc, "commit Engine write"); goto fail; }
@@ -807,6 +924,7 @@ static ed_result write_pass(ed_pass *p, const ed_config *cfg, int newlib, const 
     if(rc != SQLITE_OK){ r = sq_fail(p->disc, rc, "commit song.db write"); goto fail; }
     stats->pulled = pulled;
     stats->engine_won = won;
+    stats->metadata_changed = metadata_changed;
     return ED_OK;
 fail:
     if(p->eng && !sqlite3_get_autocommit(p->eng)) sqlite3_exec(p->eng, "ROLLBACK;", 0, 0, 0);
@@ -840,7 +958,7 @@ static ed_result sync_pass(const ed_config *cfg, ed_stats *stats, ed_pass *p){
     /* Nothing to do when Engine's file, the Disc's song list and the Disc's pending ratings are all as the
      * last completed pass left them. A clock set back since then (now < last_pass_at) never skips. */
     if(!strcmp(m.mtime, mt) && !strcmp(m.size, sz) && !strcmp(m.fp, m.fp_now) &&
-       m.last_ok && cfg->now >= m.last_at && !m.fresh) return ED_UNCHANGED;
+       m.track_meta_ok && m.last_ok && cfg->now >= m.last_at && !m.fresh) return ED_UNCHANGED;
 
     if((r = engine_precheck(dbp, walp)) != ED_OK) return r;
     int rc = sqlite3_open_v2(dbp, &p->eng, SQLITE_OPEN_READWRITE, NULL);
@@ -883,6 +1001,10 @@ ed_result ed_sync(const ed_config *cfg, ed_stats *stats){
     ed_pass p;
     memset(&p, 0, sizeof p);
     ed_result r = sync_pass(cfg, stats, &p);
+    if((r == ED_NO_LIBRARY || r == ED_UNSUPPORTED) && p.disc){
+        ed_result clear = track_meta_clear(p.disc, stats);
+        if(clear != ED_OK) r = clear;
+    }
     close_db(p.eng);
     close_db(p.disc);
     for(size_t i = 0; i < p.ne; i++){ free(p.er[i].path); free(p.er[i].name); }

@@ -36,11 +36,15 @@ ed_decision ed_merge(int pending, int base, int disc_stars, int engine_stars);
 /* Disc side (song.db): DISKOS_RATINGS holds the rating per song path (BASE is the Engine rating, in
  * stars, last seen in sync; NULL = never synced; PENDING = changed on the Disc, not yet written to
  * Engine). DISKOS_ENGINE_META holds the Engine library identity (engine_uuid, engine_mtime,
- * engine_size). One string with both CREATE TABLE IF NOT EXISTS statements, for sqlite3_exec. */
+ * engine_size). DISKOS_ENGINE_TRACK_META caches read-only analysis. One string with CREATE TABLE IF NOT EXISTS statements, for sqlite3_exec. */
 extern const char ED_DISC_DDL[];
 
 /* Stars 0..5 for path; 0 when there is no row; -1 on error. */
 int ed_rating_get(sqlite3 *disc, const char *path);
+
+/* Cached analysis: missing BPM=0, missing key=-1. Returns 1 for a matching cached row. */
+int ed_track_meta_get(sqlite3 *disc, const char *path, double *bpm, int *key);
+const char *ed_camelot_key(int key);  /* empty string for invalid key */
 
 /* Upsert STARS, set PENDING=1 and UPDATED_AT=now; BASE is NULL on insert, unchanged on update.
  * 1 on success, 0 on error or stars outside 0..5. */
@@ -78,6 +82,7 @@ typedef struct {
     int pulled;      /* not-pending Disc rows whose STARS were inserted or changed from Engine */
     int written;     /* Engine Track rows updated */
     int engine_won;  /* pending Disc rows resolved by taking Engine's value */
+    int metadata_changed; /* cached BPM/key changed; refresh Now Playing */
     int unmatched;   /* Engine rows with a resolvable path and no Disc match */
 } ed_stats;
 

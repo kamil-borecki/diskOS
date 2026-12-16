@@ -1850,6 +1850,9 @@ int mdb_rating_get(const char *path){
     sqlite3 *d = db(); if(!d){ fprintf(stderr, "enginedb: rating_get: song.db unavailable\n"); return -1; }
     return ed_rating_get(d, path);
 }
+int mdb_engine_track_get(const char *path, double *bpm, int *key){
+    return ed_track_meta_get(db(), path, bpm, key);
+}
 /* Set the rating (marks it pending for the Engine sync); 1 = stored, 0 = failed. */
 int mdb_rating_set(const char *path, int stars){
     sqlite3 *d = db(); if(!d){ fprintf(stderr, "enginedb: rating_set: song.db unavailable\n"); return 0; }

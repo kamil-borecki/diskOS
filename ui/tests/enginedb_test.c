@@ -1323,6 +1323,62 @@ static void c_sync_20k_rows_under_1s(void){
     CASE_DONE();
 }
 
+static void c_engine_analysis(void){
+    sync_case("s_analysis");
+    erow_t er[] = {
+        { "../M/a.mp3", "a.mp3", 10, 0 },
+        { "../M/b.mp3", "b.mp3", 10, 0 },
+        { "../M/c.mp3", "c.mp3", 10, 0 },
+        { "../M/d.mp3", "d.mp3", 10, 0 },
+        { "../M/e.mp3", "e.mp3", 10, 0 },
+    };
+    make_engine(3, 0, 3, "u1", er);
+    const char *songs[] = { cp("/m/a.mp3"), cp("/M/b.mp3"), cp("/M/c.mp3"), cp("/M/d.mp3") };
+    make_disc_norat(songs);
+    ed_stats st;
+    CHECK(run_sync(&st) == ED_OK && !st.metadata_changed, "missing analysis columns do not break ratings");
+    engine_sql("ALTER TABLE Track ADD COLUMN bpm INTEGER; ALTER TABLE Track ADD COLUMN bpmAnalyzed REAL;"
+               "ALTER TABLE Track ADD COLUMN key INTEGER; ALTER TABLE Track ADD COLUMN isAnalyzed INTEGER;"
+               "UPDATE Track SET bpm=128,bpmAnalyzed=128.25,key=1,isAnalyzed=1 WHERE id=1;"
+               "UPDATE Track SET bpm=95,bpmAnalyzed=0,key=99,isAnalyzed=1 WHERE id=2;"
+               "UPDATE Track SET key=0,isAnalyzed=0 WHERE id=3;"
+               "UPDATE Track SET key=0,isAnalyzed=1 WHERE id=4;"
+               "UPDATE Track SET bpm=100,key=6,isAnalyzed=1 WHERE id=5;");
+    /* Simulate upgrading a database with an old fingerprint and no analysis marker. */
+    disc_sql("DELETE FROM DISKOS_ENGINE_META WHERE K='track_meta_version';");
+    snap_t en; snap_engine(&en);
+    CHECK(run_sync(&st) == ED_OK && st.metadata_changed && !st.written, "import analysis");
+    CHECK(snap_same(&en) && !diskos_dir_exists(), "analysis does not write or back up Engine");
+    sqlite3 *d;
+    CHECK(sqlite3_open(g_disc, &d) == SQLITE_OK, "open Disc");
+    double bpm; int key;
+    CHECK(ed_track_meta_get(d, cp("/m/a.mp3"), &bpm, &key) && bpm == 128.25 && key == 1, "precise BPM and folded path");
+    CHECK(ed_track_meta_get(d, cp("/M/b.mp3"), &bpm, &key) && bpm == 95 && key == -1, "fallback BPM, invalid key");
+    CHECK(!ed_track_meta_get(d, cp("/M/c.mp3"), &bpm, &key) && bpm == 0 && key == -1, "unanalysed key hidden");
+    CHECK(ed_track_meta_get(d, cp("/M/d.mp3"), &bpm, &key) && bpm == 0 && key == 0, "valid C major, no BPM");
+    CHECK(!ed_track_meta_get(d, cp("/M/e.mp3"), &bpm, &key), "unmatched track not cached");
+    CHECK(run_sync(&st) == ED_UNCHANGED && !st.metadata_changed, "unchanged skip");
+    /* Force a full pass with identical data; do not mark changed. */
+    disc_sql("DELETE FROM DISKOS_ENGINE_META WHERE K='track_meta_version';");
+    CHECK(run_sync(&st) == ED_OK && !st.metadata_changed, "identical metadata not rewritten");
+    engine_sql("UPDATE Track SET bpmAnalyzed=129.5,key=3 WHERE id=1; DELETE FROM Track WHERE id=4;");
+    disc_sql("DELETE FROM DISKOS_ENGINE_META WHERE K='track_meta_version';");
+    CHECK(run_sync(&st) == ED_OK && st.metadata_changed, "update and removal");
+    CHECK(ed_track_meta_get(d, cp("/m/a.mp3"), &bpm, &key) && bpm == 129.5 && key == 3, "changed metadata");
+    CHECK(!ed_track_meta_get(d, cp("/M/d.mp3"), &bpm, &key), "deleted track cache removed");
+    char path[600]; engine_path(path, sizeof path, "m.db");
+    CHECK(unlink(path) == 0, "remove Engine library");
+    CHECK(run_sync(&st) == ED_NO_LIBRARY && st.metadata_changed, "clear cache if no Engine library");
+    CHECK(!ed_track_meta_get(d, cp("/m/a.mp3"), &bpm, &key), "absent library cache cleared");
+    sqlite3_close(d);
+    for(int k = 0; k < 24; k++){
+        char expected[8]; snprintf(expected, sizeof expected, "%d%c", (7 + k/2)%12+1, k%2 ? 'A' : 'B');
+        CHECK(!strcmp(ed_camelot_key(k), expected), "Camelot mapping");
+    }
+    CHECK(!ed_camelot_key(-1)[0] && !ed_camelot_key(24)[0], "invalid key");
+    CASE_DONE();
+}
+
 int main(void){
     struct { const char *name; void (*fn)(void); } cases[] = {
         {"fold_basic",         c_fold_basic},
@@ -1350,6 +1406,7 @@ int main(void){
         {"sync_unknown_schema",    c_sync_unknown_schema},
         {"sync_missing_rating_column", c_sync_missing_rating_column},
         {"sync_first_pull",        c_sync_first_pull},
+        {"engine_analysis",        c_engine_analysis},
         {"sync_writes_new_rating", c_sync_writes_new_rating},
         {"sync_mixstream_wins_new", c_sync_mixstream_wins_new},
         {"sync_writes_when_engine_unchanged", c_sync_writes_when_engine_unchanged},
