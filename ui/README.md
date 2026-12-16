@@ -92,20 +92,35 @@ LVGL  := /path/to/lvgl
 
 ## Build in Docker (recommended)
 
-The container builds the cross compiler from musl-cross-make at a pinned commit, with
-source-download hashes from that recipe. It also builds FreeType from the in-tree source:
+The container builds the two pinned musl cross toolchains and includes Python plus the
+GNU MIPS compiler used only for the dynamically linked stock decoder helper. The wrapper mounts
+the repository fonts, a persistent dependency cache, and the two private external inputs without
+copying them into the image.
+
+By default it expects:
+
+- `ui/vendor-src/ffmpeg/ffmpeg-4.2.2.tar.xz`
+- `ui/.build-cache/fixtures/v257/`, an extracted stock V2.57 root filesystem
+
+From the repository root:
 
 ```sh
-docker build -t diskos-ui-builder .                                  # from this ui/ directory
-docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/src" \
-  -v /path/to/inputs:/inputs:ro -e STOCK_AV_HEADERS=/inputs/ffmpeg-4.2.2.tar.xz \
-  -e STOCK_SYSROOT=/inputs/stock-v257 diskos-ui-builder
+sh tools/build-ui-docker.sh
 ```
 
-The static `mq_ui` lands in the current directory. Supply the two external inputs above
-and ensure the container also has the stock helper compiler and strip tool. The `-u` flag keeps the build outputs owned by you, not root.
+Override either location when needed:
 
-The first `docker build` compiles GCC twice (C, then C++ for HarfBuzz), so it takes a while; later UI builds reuse the image.
+```sh
+STOCK_AV_HEADERS=/path/to/ffmpeg-4.2.2.tar.xz \
+STOCK_SYSROOT=/path/to/extracted/stock-v257 \
+sh tools/build-ui-docker.sh
+```
+
+The script verifies the required stock libraries before starting Docker. The static `mq_ui`
+lands in `ui/`; container writes run with the host uid/gid. Private stock files and cached native
+dependencies stay under the gitignored `ui/.build-cache/`.
+
+The first `docker build` compiles GCC twice (C, then C++ for HarfBuzz), so it takes a while; later UI builds reuse Docker's layers.
 
 ## Troubleshooting
 
