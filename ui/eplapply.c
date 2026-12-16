@@ -17,6 +17,7 @@
 #include "sdio.h"
 #include "screens.h"
 #include "i18n.h"
+#include "ui_wake.h"
 
 #define EPL_RETRY_STOPS 3   /* passes requested after consecutive failed stops */
 #define EPL_TRIES 5   /* attempts per unit: song.db's UI connection has busy_timeout 0, so a passing lock fails one */
@@ -78,6 +79,8 @@ static void apply_end(void){
     pthread_mutex_lock(&g_mu);
     g_busy = 0;
     pthread_mutex_unlock(&g_mu);
+    /* The global Engine sync indicator also covers this staged UI-thread apply. */
+    ui_notify(UI_WAKE_RATINGS);
 }
 
 static void abandon(const char *why){

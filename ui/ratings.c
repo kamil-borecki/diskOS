@@ -35,6 +35,7 @@ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv;                 /* CLOCK_MONOTONIC, set up in ratings_init */
 static int g_started;                       /* worker running (g_mu) */
 static int g_requested;                     /* a pass is wanted (g_mu) */
+static int g_syncing;                       /* worker is inside a pass (g_mu) */
 static struct timespec g_last_req;          /* monotonic time of the latest request (g_mu) */
 static int g_rating_changed;                /* a pass changed Disc ratings; UI must refresh (g_mu) */
 static int g_toast_pending = TOAST_NONE;    /* message waiting for the UI thread (g_mu) */
@@ -65,6 +66,16 @@ static void toast_post(int kind){
     }
     pthread_mutex_unlock(&g_mu);
     if(queued) ui_notify(UI_WAKE_RATINGS);   /* outside g_mu; the main loop calls ratings_poll_ui() */
+}
+
+/* Publish worker activity without ever touching LVGL off the UI thread. */
+static void syncing_set(int on){
+    int changed;
+    pthread_mutex_lock(&g_mu);
+    changed = g_syncing != on;
+    g_syncing = on;
+    pthread_mutex_unlock(&g_mu);
+    if(changed) ui_notify(UI_WAKE_RATINGS);
 }
 
 /* One pass. Returns without touching g_mu. Worker thread only. */
@@ -143,7 +154,9 @@ static void *worker(void *arg){
         }
         g_requested = 0;    /* a request that arrives during the pass sets it again */
         pthread_mutex_unlock(&g_mu);
+        syncing_set(1);
         run_pass();
+        syncing_set(0);
         pthread_mutex_lock(&g_mu);
     }
     return NULL;
@@ -179,8 +192,10 @@ void ratings_poll_ui(void){
     g_toast_pending = TOAST_NONE;
     int changed = g_rating_changed;
     g_rating_changed = 0;
+    int syncing = g_syncing;
     pthread_mutex_unlock(&g_mu);
     epl_ui_poll();
+    ui_sync_indicator(syncing || epl_ui_busy());
     if(changed) npmenu_rating_changed();
     if(kind == TOAST_UNSUPPORTED) ui_toast(tr(MSG_UNSUPPORTED));
     else if(kind == TOAST_NO_SPACE) ui_toast(tr(MSG_NO_SPACE));

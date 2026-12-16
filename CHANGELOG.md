@@ -25,6 +25,8 @@ Entries follow the Keep a Changelog format, with Added, Changed, and Fixed categ
   tracks the Engine library on the card matches. They are only read from Engine, refreshed when
   ratings sync, and hidden while beaming and for books; the key is shown only for tracks Engine
   has analysed.
+- Engine DJ synchronization shows a small, touch-through activity pill while ratings, tempo,
+  keys or playlists are being synchronized. Fast no-change checks finish without flashing it.
 - Engine DJ playlists: the playlists of the Engine library on the card (`Engine Library/Database2/m.db`)
   appear in Library > Playlists, ordered by when each was added (after your own at first, in Engine's order, then later additions), and follow Engine at start-up, when the Disc wakes, when the card
   returns, at the end of a scan and after a rating is set ("Engine playlists updated"). Folders are flattened

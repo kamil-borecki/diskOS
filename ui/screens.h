@@ -23,6 +23,7 @@ int  screen_anim_on(void);   /* the Animations setting as the screen manager app
 void screen_set_anim(int on);
 int  screen_current(void);
 void ui_toast(const char *msg);
+void ui_sync_indicator(int visible);         /* persistent, touch-through Engine sync activity pill */
 void ui_clock_text_ago(uint64_t age_ms, char *out, int cap);   /* time of day age_ms ago, clock format */
 void splash_start(void);
 /* the "something" block-matrix clock (home.c): handle 0 = Home, 1 = screensaver */
