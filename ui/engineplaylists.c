@@ -620,7 +620,9 @@ static int open_song_db(const char *path, sqlite3 **out){
 
 static void log_oom(void){ fprintf(stderr, "engineplaylists: out of memory\n"); }
 
-ed_result epl_prepare(const ed_config *cfg, epl_plan *out){
+typedef struct { size_t lists, entries, foreign, unmatched, ops[4]; } epl_counts;
+
+static ed_result prepare_run(const ed_config *cfg, epl_plan *out, epl_counts *ct){
     if(!out) return ED_ERROR;
     memset(out, 0, sizeof *out);
     if(!cfg || !cfg->disc_db || !cfg->card_root){ fprintf(stderr, "engineplaylists: refused: incomplete config\n"); return ED_ERROR; }
@@ -690,10 +692,8 @@ ed_result epl_prepare(const ed_config *cfg, epl_plan *out){
     }
     if(!epl_decide(ed_lib_uuid(lib), lists, nl, ids, ni, pids, np, out)){ log_oom(); goto done; }
 
-    size_t cnt[4] = { 0, 0, 0, 0 };
-    for(size_t i = 0; i < out->nops; i++) cnt[out->ops[i].kind]++;
-    fprintf(stderr, "engineplaylists: plan ok: lists %zu, entries %zu, foreign %zu, unmatched %zu, ops %zu/%zu/%zu/%zu\n",
-            nl, w.entries, w.foreign, w.unmatched, cnt[EPL_CREATE], cnt[EPL_REPLACE], cnt[EPL_RENAME], cnt[EPL_DELETE]);
+    ct->lists = nl; ct->entries = w.entries; ct->foreign = w.foreign; ct->unmatched = w.unmatched;
+    for(size_t i = 0; i < out->nops; i++) ct->ops[out->ops[i].kind]++;
 
     /* The read transaction on Engine ends before the song.db write. */
     ed_lib_close(lib); lib = NULL;
@@ -711,4 +711,16 @@ done:
     free(dnames); free(nin); free(lists);
     sqlite3_close(disc);
     return res;
+}
+
+ed_result epl_prepare(const ed_config *cfg, epl_plan *out){
+    static const char *const names[] = { "ok", "no library", "unchanged", "unsupported", "no space",
+                                         "backup failed", "busy", "aborted", "error" };
+    epl_counts ct;
+    memset(&ct, 0, sizeof ct);
+    ed_result r = prepare_run(cfg, out, &ct);
+    fprintf(stderr, "engineplaylists: plan %s: lists %zu, entries %zu, foreign %zu, unmatched %zu, ops %zu/%zu/%zu/%zu\n",
+            (unsigned)r < sizeof names / sizeof names[0] ? names[r] : "?", ct.lists, ct.entries, ct.foreign, ct.unmatched,
+            ct.ops[EPL_CREATE], ct.ops[EPL_REPLACE], ct.ops[EPL_RENAME], ct.ops[EPL_DELETE]);
+    return r;
 }
