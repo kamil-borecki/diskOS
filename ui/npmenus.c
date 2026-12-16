@@ -50,11 +50,17 @@ static void fav_refresh(void){   /* every playback update: the text only when it
     if(cast && row && dim_row != row){ lv_obj_set_style_opa(row, LV_OPA_50, 0); dim_row = row; }
     else if(!cast && dim_row){ if(dim_row == row) lv_obj_set_style_opa(row, LV_OPA_COVER, 0); dim_row = NULL; }
 }
-static const char *rating_refusal(void){   /* why a rating cannot be set now, or NULL */
-    if(!g_have || !g_path[0]) return "No song to rate";
+/* Why a rating cannot be set, or NULL: one rule for the Rating row and the Now Playing star. */
+static const char *refusal_of(int have, const char *path, int cue, int sacd){
+    if(!have || !path || !path[0]) return "No song to rate";
     if(ui_receiver_active()) return "Return to Local first";
-    if(g_cue || g_sacd) return "Rating is not available for CUE and ISO tracks";
+    if(cue || sacd) return "Rating is not available for CUE and ISO tracks";
     return NULL;
+}
+static const char *rating_refusal(void){ return refusal_of(g_have, g_path, g_cue, g_sacd); }   /* the panel's own copy of the track */
+const char *npmenu_rating_refusal_for(const track_state_t *st){
+    int have = st && st->have_track;
+    return refusal_of(have, have ? st->path : NULL, have && st->is_cue_valid && st->is_cue, have && st->is_sacd);
 }
 static void rating_refresh(void){
     if(g_rating_stars) stars_set(g_rating_stars, g_rating);

@@ -82,7 +82,7 @@ Time and Date start on, using the Theme font at the bottom. Preview shows the co
 
 ### Now Playing
 
-Now Playing shows the current song, elapsed and remaining time, playback controls, play mode, and a Favourites heart; most themes also show cover art and album. Tap previous, play or pause, and next for transport; tap the heart to add or remove the current music track from Favourites, and tap the mode icon to cycle Sequential, Shuffle, Repeat One, Repeat All, and Single. Drag the progress control to seek, tap visible cover art for full-screen art (the current track's sharp cover, edge to edge), and tap the moon to choose a sleep timer; a book also offers End of chapter. Swipe left across the page to the Options hub, or open its context and tuning panels with the on-screen side controls; a deliberate right swipe returns, while a short drag on the seek control stays a seek. The Beam button beside the heart opens the Beam picker.
+Now Playing shows the current song, elapsed and remaining time, playback controls, play mode, and a rating star; most themes also show cover art and album. Tap previous, play or pause, and next for transport; tap the star to rate the current music track (see [Ratings and Engine DJ](#ratings-and-engine-dj)), and tap the mode icon to cycle Sequential, Shuffle, Repeat One, Repeat All, and Single. Drag the progress control to seek, tap visible cover art for full-screen art (the current track's sharp cover, edge to edge), and tap the moon to choose a sleep timer; a book also offers End of chapter. Swipe left across the page to the Options hub, or open its context and tuning panels with the on-screen side controls; a deliberate right swipe returns, while a short drag on the seek control stays a seek. The Beam button beside the star opens the Beam picker.
 
 The Display > Now Playing choice sets Cover or a spinning Vinyl image. halo and something place art inside a round seek ring; hi-fi adds an LCD-like time readout, blueprint adds cover crop marks, and stone uses a thick ring and pill-shaped play key. Bauhaus splits the art and controls with a straight seek bar, zine tapes art above a highlighter-style bar, and terminal hides art for a text readout and straight bar. Vinyl freezes when paused and spins while the screen is showing a playing track that has cover art; a missing cover uses a still placeholder where art is shown.
 
@@ -117,6 +117,8 @@ The Options hub opens Beam (its value shows where the sound goes: This Disc or t
 
 Rate the playing track from 0 to 5 stars in the Now Playing context panel (the three-dot icon, headed Options), on the Rating row. Tap a star to set that rating; tap the star that matches the current rating to clear it. The row is dimmed, with a toast saying why, when there is no local file to rate: nothing playing, AirPlay Receiving, or a CUE or ISO sub-track. Ratings are kept on the Disc and are always available there.
 
+Now Playing shows the rating where the Favourites heart used to be: an empty star for an unrated track, or a filled star and the number of stars. Tap it to open the same picker. It is dimmed, and a tap says why, whenever the Rating row would refuse; for a book the sleep-timer moon takes its place. Favourites stay in the context panel and on the Quick Settings tile.
+
 Sharing with Engine DJ works only through the Engine library on the Disc's own SD card (`Engine Library/Database2/m.db`), when the Disc is used as a USB drive by Engine DJ hardware. Engine does not read rating tags from files, so diskOS writes no tags. What to expect:
 
 - Only tracks the Engine hardware has already loaded from that card get stars in Engine. A rating you give a new track on the Disc reaches Engine after the hardware has loaded that track once and the card is back in the Disc.
@@ -127,6 +129,8 @@ Sharing with Engine DJ works only through the Engine library on the Disc's own S
 - Only known Engine library versions are written to: schema 3.0.0 to 3.0.3 (Engine DJ 4.5 and 5.x). Only 3.0.3 has been checked on a real library; 3.0.0 to 3.0.2 are accepted from the schema published by the libdjinterop project. For an unknown version, syncing pauses with a one-time message and ratings stay on the Disc until diskOS adds support.
 - The Disc's clock stamps Engine's "last edited" time for the changes it makes, so a wrong clock on the Disc gives a wrong timestamp.
 - Verified on one card and library so far. Other cards or Engine versions may differ; the version check and the log are the safeguard. The log lines start with `enginedb:`. You can read them when `mq_ui` is started over SSH in Debug Mode as described in the [UI development workflow](DEV_WORKFLOW.md#4-hot-reload-the-important-part), which writes them to `/usr/data/diskos_boot.log`.
+
+For a local music track that the Engine library on the card matches, Now Playing also shows Engine's tempo and key at the start of the album line, for example `128.0 BPM · 8A · Album`: the BPM with one decimal from Engine's analysis, and the key in Camelot notation. diskOS only reads these values and never writes them back; they are refreshed whenever ratings sync. The key is left out when Engine has none, and for tracks Engine has not marked as analysed even if it holds a key for them (for example from the file's tags). Nothing is shown while beaming or for books, and the values are cleared when the card has no Engine library or an unsupported one. Themes that hide the album line show the tempo and key alone on it.
 
 ### Beam
 
@@ -231,7 +235,7 @@ Tap Search on Home or in Quick Settings, then tap the wider search field below t
 
 ### Favourites and History
 
-Tap the heart on Now Playing, use the current-song context action, or enable the Quick Settings Favourite tile to change the current song's state. Library > Favourites lists loved tracks; tap one to play it and hold one to remove it. Play and Shuffle act on the Favourites list. A failed favourite removal shows an error. Favourite toggles for the playing track are unavailable during Beam. History's Most Played and Recently Played lists let you tap a song to play it; their order follows listening history rather than the alphabet.
+Use Add to Favourites in the Now Playing context panel, or enable the Quick Settings Favourite tile, to change the current song's state. Library > Favourites lists loved tracks; tap one to play it and hold one to remove it. Play and Shuffle act on the Favourites list. A failed favourite removal shows an error. Favourite toggles for the playing track are unavailable during Beam. History's Most Played and Recently Played lists let you tap a song to play it; their order follows listening history rather than the alphabet.
 
 <table>
 <tr>

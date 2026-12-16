@@ -21,6 +21,15 @@ Entries follow the Keep a Changelog format, with Added, Changed, and Fixed categ
   written: 3.0.3 is checked on a real library, 3.0.0 to 3.0.2 follow libdjinterop's schema. An
   unknown version pauses syncing and ratings stay on the Disc. See
   [A tour of diskOS](docs/TOUR.md#ratings-and-engine-dj).
+- Now Playing shows Engine DJ's tempo and Camelot key at the start of the album line for local
+  tracks the Engine library on the card matches. They are only read from Engine, refreshed when
+  ratings sync, and hidden while beaming and for books; the key is shown only for tracks Engine
+  has analysed.
+
+### Changed
+
+- Now Playing shows the track's rating in place of the Favourites heart: tap the star to rate.
+  Favourites stay in the Now Playing context panel and on the Quick Settings tile.
 
 ## [1.2.3] - 2026-11-19
 

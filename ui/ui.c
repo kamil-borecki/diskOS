@@ -81,6 +81,7 @@ static lv_obj_t *rating_star;
 static lv_obj_t *btn_sleep;    /* audiobook sleep-timer moon (occupies the heart slot for books) */
 static lv_obj_t *sleep_icon;
 static int g_np_rating, g_np_have, g_rating_px, g_rating_py;
+static int g_np_rating_refused;   /* the picker would refuse this track: the star is dimmed (set in ui_update) */
 static char g_np_curpath[TRACK_PATH_MAX];
 static char g_np_rating_path[TRACK_PATH_MAX];
 static char g_np_engine_meta[48];  /* cached BPM and Camelot, refreshed with ratings */
@@ -1092,8 +1093,8 @@ static void np_rating_paint(int rating, int have)
         if(have) lv_obj_remove_flag(btn_fav, LV_OBJ_FLAG_HIDDEN);
         else     lv_obj_add_flag(btn_fav, LV_OBJ_FLAG_HIDDEN);
     }
-    /* A receiver has no local path to rate. The shared picker supplies the precise refusal toast. */
-    lv_opa_t want_opa = playback_source() != PB_SRC_LOCAL ? LV_OPA_50 : LV_OPA_COVER;
+    /* Dimmed exactly when the shared picker refuses this track (npmenu_rating_refusal_for); a tap then shows its toast. */
+    lv_opa_t want_opa = g_np_rating_refused ? LV_OPA_50 : LV_OPA_COVER;
     if(lv_obj_get_style_opa(btn_fav, LV_PART_MAIN) != want_opa) lv_obj_set_style_opa(btn_fav, want_opa, 0);
     stars_set(rating_star, rating > 0 ? 1 : 0);
     if(rating > 0){
@@ -3715,6 +3716,7 @@ void ui_update(const track_state_t *st)
         if(fsart_source != playback_source() || strcmp(fsart_path, st->path) != 0){ copy_cstr(fsart_path, sizeof fsart_path, st->path); fsart_reload_img(); }
     }
     snprintf(g_np_curpath, sizeof g_np_curpath, "%s", st->path);
+    g_np_rating_refused = npmenu_rating_refusal_for(st) != NULL;
     np_rating_refresh(st->path, 1, 0);
     /* Secondary line. For a BOOK it shows the current chapter (an album tag is meaningless for an
      * audiobook, and the all-songs queue position is noise); for music it's the album, carrying the

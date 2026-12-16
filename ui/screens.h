@@ -121,6 +121,7 @@ int  ui_detect_source_mode(void);          /* M17: the ACTUAL mode from the USB 
 void npmenu_set(const track_state_t *st, int playing, const void *thumb_src);
 void npmenu_rating_changed(void);     /* a sync pass changed Disc ratings: refresh the cached stars */
 void npmenu_rate_open(void);          /* open the shared rating picker for the current local track */
+const char *npmenu_rating_refusal_for(const track_state_t *st);   /* why st cannot be rated now (the picker's own toast), NULL = it can */
 void ui_np_rating_changed(void);      /* refresh the Now Playing star after a local/Engine rating change */
 void npmenu_close_transients(void);   /* dismiss lv_layer_top popups on navigation */
 int ui_set_favorite(int on);    /* love/unlove the current song (0104); 0 = refused (casting), nothing sent and the caller must not flip or toast */
