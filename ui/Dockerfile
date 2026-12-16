@@ -7,16 +7,17 @@
 # A second build of the same recipe with toolchain/mcm-cxx.mak appended adds the C++ compiler HarfBuzz needs
 # (HB_CROSS); the C compiler that builds the UI is unchanged.
 #
-# Build the image:   docker build -t diskos-ui-builder .        (from this ui/ directory; builds GCC twice: takes a while)
-# Build the UI:       docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/src" diskos-ui-builder
-#   The `-u` keeps the built mq_ui/*.o owned by you, not root. LVGL is vendored at ui/lvgl; FreeType 2.13.3 is vendored at ui/third_party.
-#   The static mipsel `mq_ui` lands in the current directory, plus the helpers: make diskos-artdec diskos-bootprobe
+# From the repository root, use tools/build-ui-docker.sh. It mounts the UI source, fonts,
+# build cache, verified FFmpeg headers and the user's extracted stock V2.57 sysroot.
+# The static mipsel `mq_ui` lands in ui/, plus the helper binaries.
 
 FROM debian:12-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential ca-certificates git wget xz-utils bzip2 patch rsync file \
-    && rm -rf /var/lib/apt/lists/*
+        build-essential ca-certificates git wget xz-utils bzip2 patch rsync file python3 \
+        gcc-mipsel-linux-gnu binutils-mipsel-linux-gnu libc6-dev-mipsel-cross \
+    && rm -rf /var/lib/apt/lists/* \
+    && install -d -m 0777 /scratch
 
 ARG MCM_URL=https://github.com/richfelker/musl-cross-make.git
 ARG MCM_COMMIT=227df8b99103f9c59f6570babf892978e293082f
