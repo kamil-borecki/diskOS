@@ -2357,6 +2357,11 @@ int mdb_playlist_sync_registry(void){
     char q[600];
     snprintf(q, sizeof q, "DELETE FROM PLAYLIST_INFO WHERE ID IN (SELECT PID %s);", gone);
     if(ok && sqlite3_exec(d, q, 0, 0, 0) != SQLITE_OK) ok = 0;
+    /* an Engine identity of a playlist deleted in stock's UI goes with it; otherwise a later stock playlist adopted under
+     * the same LIST_ID (step 1) would inherit the identity and be treated as Engine's. Before the DISKOS_PL_SYNCED delete:
+     * `gone` reads that table. */
+    snprintf(q, sizeof q, "DELETE FROM DISKOS_ENGINE_PLAYLISTS WHERE PID IN (SELECT PID %s);", gone);
+    if(ok && sqlite3_exec(d, q, 0, 0, 0) != SQLITE_OK) ok = 0;
     snprintf(q, sizeof q, "DELETE FROM DISKOS_PL_SYNCED WHERE PID IN (SELECT PID %s);", gone);
     if(ok && sqlite3_exec(d, q, 0, 0, 0) != SQLITE_OK) ok = 0;
     /* 0. every playlist that has members gets a stock row (the diskOS name, else stock's own placeholder form). This is
@@ -2385,6 +2390,16 @@ int mdb_playlist_sync_registry(void){
         if(sqlite3_step(ins) != SQLITE_DONE) ok = 0;
         sqlite3_finalize(ins);
         if(ok && !diskos_assign_export_uid(d, id)) ok = 0;
+        /* a stock playlist is never Engine's: drop a stale identity row that still carries this id */
+        if(ok){
+            sqlite3_stmt *di;
+            if(sqlite3_prepare_v2(d, "DELETE FROM DISKOS_ENGINE_PLAYLISTS WHERE PID=?1;", -1, &di, NULL) != SQLITE_OK) ok = 0;
+            else {
+                sqlite3_bind_int64(di, 1, id);
+                if(sqlite3_step(di) != SQLITE_DONE) ok = 0;
+                sqlite3_finalize(di);
+            }
+        }
     }
     if(ok && rc != SQLITE_DONE) ok = 0;   /* a read that failed part-way must not commit a partial adoption */
     if(sel) sqlite3_finalize(sel);
@@ -2682,34 +2697,6 @@ int mdb_playlist_add_ids(long pid, const int *ids, int n){
     if(ok && sqlite3_exec(d, "RELEASE pladdids;", 0, 0, 0) == SQLITE_OK) return added;
     sqlite3_exec(d, "ROLLBACK TO pladdids;", 0, 0, 0);
     sqlite3_exec(d, "RELEASE pladdids;", 0, 0, 0);
-    if(owns && !sqlite3_get_autocommit(d)) sqlite3_exec(d, "ROLLBACK;", 0, 0, 0);
-    return -1;
-}
-/* Add these SONG paths in order (the SQL of mdb_playlist_add_song_ex, one savepoint). Paths not in SONG, or already held,
- * are skipped. Returns the number added, or -1 if a write failed (nothing is then added). */
-int mdb_playlist_add_paths(long pid, const char *const *paths, int n){
-    if(pid <= 0 || !paths || n <= 0) return 0;
-    sqlite3 *d = db(); if(!d) return -1;
-    sqlite3_stmt *st;
-    int owns = sqlite3_get_autocommit(d);
-    if(sqlite3_exec(d, "SAVEPOINT pladdpaths;", 0, 0, 0) != SQLITE_OK) return -1;
-    if(sqlite3_prepare_v2(d, "INSERT OR IGNORE INTO CUSTOM_PLAYLIST (" PL_COLS ") SELECT ?1," PL_SRC " FROM SONG S WHERE S.PATH=?2 " PL_NODUP
-                             " GROUP BY S.PATH,IFNULL(S.TRACK,0) ORDER BY MIN(S.ID);",
-                          -1, &st, NULL) != SQLITE_OK){
-        sqlite3_exec(d, "ROLLBACK TO pladdpaths;", 0, 0, 0); sqlite3_exec(d, "RELEASE pladdpaths;", 0, 0, 0);
-        if(owns && !sqlite3_get_autocommit(d)) sqlite3_exec(d, "ROLLBACK;", 0, 0, 0);
-        return -1;
-    }
-    int added = 0, ok = 1;
-    for(int i = 0; i < n && ok; i++){
-        if(!paths[i] || !paths[i][0]) continue;
-        sqlite3_reset(st); sqlite3_bind_int64(st, 1, pid); sqlite3_bind_text(st, 2, paths[i], -1, SQLITE_STATIC);
-        if(sqlite3_step(st) != SQLITE_DONE) ok = 0; else if(sqlite3_changes(d) > 0) added++;
-    }
-    sqlite3_finalize(st);
-    if(ok && sqlite3_exec(d, "RELEASE pladdpaths;", 0, 0, 0) == SQLITE_OK) return added;
-    sqlite3_exec(d, "ROLLBACK TO pladdpaths;", 0, 0, 0);
-    sqlite3_exec(d, "RELEASE pladdpaths;", 0, 0, 0);
     if(owns && !sqlite3_get_autocommit(d)) sqlite3_exec(d, "ROLLBACK;", 0, 0, 0);
     return -1;
 }
@@ -3177,6 +3164,20 @@ long mdb_engine_playlist_create(const char *uuid, long long list_id, const char 
     if(!uuid || !uuid[0] || !name || !name[0] || strlen(name) >= MDB_STR) return 0;
     sqlite3 *d = db(); if(!d) return 0;
     if(!epl_txn_begin(d, "create")) return 0;
+    /* (uuid, list_id) already stands for a live playlist: a second create would duplicate it */
+    {
+        sqlite3_stmt *st; int held = -1;
+        if(sqlite3_prepare_v2(d, "SELECT EXISTS(SELECT 1 FROM DISKOS_ENGINE_PLAYLISTS e WHERE e.ENGINE_UUID=?1 AND e.ENGINE_LIST_ID=?2 "
+                                 "AND EXISTS (SELECT 1 FROM PLAYLIST_INFO p WHERE p.ID=e.PID));", -1, &st, NULL) == SQLITE_OK){
+            sqlite3_bind_text(st, 1, uuid, -1, SQLITE_STATIC); sqlite3_bind_int64(st, 2, (sqlite3_int64)list_id);
+            if(sqlite3_step(st) == SQLITE_ROW) held = sqlite3_column_int(st, 0) != 0;
+            sqlite3_finalize(st);
+        }
+        if(held != 0){
+            fprintf(stderr, "engineplaylists: create refused: %s\n", held < 0 ? "identity lookup failed" : "list already has a playlist");
+            return epl_txn_fail(d, "create");
+        }
+    }
     long pid = mdb_playlist_create(name);
     if(pid <= 0) return epl_txn_fail(d, "create");
     if(!epl_identity_put(d, uuid, (int64_t)list_id, pid, name, "")) return epl_txn_fail(d, "create");
@@ -3217,6 +3218,34 @@ int mdb_engine_playlist_clear(long pid, const char *name){
     if(!ok || !epl_rename_and_stamp(d, pid, name, "")) return epl_txn_fail(d, "clear");
     if(sqlite3_exec(d, "COMMIT;", 0, 0, 0) != SQLITE_OK) return epl_txn_fail(d, "clear commit");
     return 1;
+}
+/* Add these SONG paths, in order, to an Engine playlist; one SAVEPOINT, so a failed slice adds nothing. The SQL of
+ * mdb_playlist_add_song_ex WITHOUT PL_NODUP: an Engine fill always starts on an empty list (just created or cleared)
+ * and the plan holds each path once (epl_prepare), and PL_NODUP is a correlated scan of CUSTOM_PLAYLIST (no index on it,
+ * and none may be added: an index changes the player's order) that slows every slice as the table grows. Paths not in
+ * SONG add nothing. Returns the number added, or -1 (not an Engine playlist, or a write failed: nothing was added). */
+int mdb_engine_playlist_add_paths(long pid, const char *const *paths, int n){
+    if(pid <= 0 || !paths || n <= 0) return 0;
+    sqlite3 *d = db(); if(!d) return -1;
+    if(epl_is_engine(d, pid) != 1){ fprintf(stderr, "engineplaylists: fill refused: pid %ld is not an Engine playlist\n", pid); return -1; }
+    int owns = sqlite3_get_autocommit(d);
+    if(sqlite3_exec(d, "SAVEPOINT pladdpaths;", 0, 0, 0) != SQLITE_OK){ fprintf(stderr, "engineplaylists: fill: savepoint failed\n"); return -1; }
+    sqlite3_stmt *st = NULL;
+    int added = 0, ok = 1;
+    if(sqlite3_prepare_v2(d, "INSERT OR IGNORE INTO CUSTOM_PLAYLIST (" PL_COLS ") SELECT ?1," PL_SRC " FROM SONG S WHERE S.PATH=?2 "
+                             "GROUP BY S.PATH,IFNULL(S.TRACK,0) ORDER BY MIN(S.ID);", -1, &st, NULL) != SQLITE_OK) ok = 0;
+    for(int i = 0; ok && i < n; i++){
+        if(!paths[i] || !paths[i][0]) continue;
+        sqlite3_reset(st); sqlite3_bind_int64(st, 1, pid); sqlite3_bind_text(st, 2, paths[i], -1, SQLITE_STATIC);
+        if(sqlite3_step(st) != SQLITE_DONE) ok = 0; else added += sqlite3_changes(d);
+    }
+    if(st) sqlite3_finalize(st);
+    if(ok && sqlite3_exec(d, "RELEASE pladdpaths;", 0, 0, 0) == SQLITE_OK) return added;
+    fprintf(stderr, "engineplaylists: fill failed, rolled back\n");
+    sqlite3_exec(d, "ROLLBACK TO pladdpaths;", 0, 0, 0);
+    sqlite3_exec(d, "RELEASE pladdpaths;", 0, 0, 0);
+    if(owns && !sqlite3_get_autocommit(d)) sqlite3_exec(d, "ROLLBACK;", 0, 0, 0);
+    return -1;
 }
 static int epl_engine_rename_op(long pid, const char *name, const char *hash, const char *what){
     if(pid <= 0 || !name || !name[0] || !hash || strlen(name) >= MDB_STR) return 0;
