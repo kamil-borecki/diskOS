@@ -116,3 +116,256 @@ void epl_hash_paths(const char *const *paths, size_t n, char out[EPL_HASH_LEN + 
     }
     snprintf(out, EPL_HASH_LEN + 1, "%016llx", (unsigned long long)h);
 }
+
+/* ---- identity table ---- */
+const char EPL_DISC_DDL[] =
+    "CREATE TABLE IF NOT EXISTS DISKOS_ENGINE_PLAYLISTS("
+    "ENGINE_UUID TEXT NOT NULL, ENGINE_LIST_ID INTEGER NOT NULL, PID INTEGER NOT NULL UNIQUE, "
+    "NAME TEXT NOT NULL, HASH TEXT NOT NULL, PRIMARY KEY(ENGINE_UUID, ENGINE_LIST_ID));";
+
+#define STAMP_KEY "engine_playlists_stamp"
+
+static sqlite3_stmt *prep(sqlite3 *d, const char *what, const char *sql){
+    sqlite3_stmt *st = NULL;
+    if(!d){ fprintf(stderr, "engineplaylists: %s: no database\n", what); return NULL; }
+    if(sqlite3_prepare_v2(d, sql, -1, &st, NULL) != SQLITE_OK){
+        fprintf(stderr, "engineplaylists: %s prepare: %s\n", what, sqlite3_errmsg(d));
+        return NULL;
+    }
+    return st;
+}
+
+/* Step a statement that returns no rows; finalizes it. Returns 1 on DONE. */
+static int run(sqlite3 *d, sqlite3_stmt *st, const char *what){
+    int rc = sqlite3_step(st);
+    if(rc != SQLITE_DONE) fprintf(stderr, "engineplaylists: %s step: %s\n", what, sqlite3_errmsg(d));
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE;
+}
+
+static char *dup_col(sqlite3_stmt *st, int c){
+    const unsigned char *t = sqlite3_column_text(st, c);
+    return strdup(t ? (const char *)t : "");
+}
+
+void epl_idents_free(epl_ident *v, size_t n){
+    if(!v) return;
+    for(size_t i = 0; i < n; i++){ free(v[i].uuid); free(v[i].name); free(v[i].hash); }
+    free(v);
+}
+
+int epl_identity_load(sqlite3 *d, epl_ident **out, size_t *n){
+    *out = NULL; *n = 0;
+    sqlite3_stmt *st = prep(d, "identity_load",
+        "SELECT ENGINE_UUID, ENGINE_LIST_ID, PID, NAME, HASH FROM DISKOS_ENGINE_PLAYLISTS ORDER BY PID;");
+    if(!st) return 0;
+    epl_ident *v = NULL; size_t cnt = 0, cap = 0;
+    int rc;
+    while((rc = sqlite3_step(st)) == SQLITE_ROW){
+        if(cnt == cap){
+            size_t nc = cap ? cap * 2 : 16;
+            epl_ident *nv = realloc(v, nc * sizeof *v);
+            if(!nv){ fprintf(stderr, "engineplaylists: identity_load: out of memory\n"); goto fail; }
+            v = nv; cap = nc;
+        }
+        epl_ident *e = &v[cnt];
+        e->uuid = dup_col(st, 0); e->list_id = sqlite3_column_int64(st, 1); e->pid = (long)sqlite3_column_int64(st, 2);
+        e->name = dup_col(st, 3); e->hash = dup_col(st, 4);
+        cnt++;
+        if(!e->uuid || !e->name || !e->hash){ fprintf(stderr, "engineplaylists: identity_load: out of memory\n"); goto fail; }
+    }
+    if(rc != SQLITE_DONE){ fprintf(stderr, "engineplaylists: identity_load step: %s\n", sqlite3_errmsg(d)); goto fail; }
+    sqlite3_finalize(st);
+    *out = v; *n = cnt;
+    return 1;
+fail:
+    sqlite3_finalize(st);
+    epl_idents_free(v, cnt);
+    return 0;
+}
+
+int epl_identity_put(sqlite3 *d, const char *uuid, int64_t list_id, long pid, const char *name, const char *hash){
+    if(!uuid || !name || !hash){ fprintf(stderr, "engineplaylists: identity_put refused: missing argument\n"); return 0; }
+    sqlite3_stmt *st = prep(d, "identity_put",
+        "INSERT OR REPLACE INTO DISKOS_ENGINE_PLAYLISTS(ENGINE_UUID,ENGINE_LIST_ID,PID,NAME,HASH) VALUES(?1,?2,?3,?4,?5);");
+    if(!st) return 0;
+    sqlite3_bind_text(st, 1, uuid, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 2, (sqlite3_int64)list_id);
+    sqlite3_bind_int64(st, 3, (sqlite3_int64)pid);
+    sqlite3_bind_text(st, 4, name, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 5, hash, -1, SQLITE_TRANSIENT);
+    return run(d, st, "identity_put");
+}
+
+int epl_identity_update(sqlite3 *d, long pid, const char *name, const char *hash){
+    if(!name || !hash){ fprintf(stderr, "engineplaylists: identity_update refused: missing argument\n"); return 0; }
+    sqlite3_stmt *st = prep(d, "identity_update", "UPDATE DISKOS_ENGINE_PLAYLISTS SET NAME=?2, HASH=?3 WHERE PID=?1;");
+    if(!st) return 0;
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)pid);
+    sqlite3_bind_text(st, 2, name, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 3, hash, -1, SQLITE_TRANSIENT);
+    if(!run(d, st, "identity_update")) return 0;
+    return sqlite3_changes(d) == 1;
+}
+
+int epl_identity_drop(sqlite3 *d, const char *uuid, int64_t list_id){
+    if(!uuid){ fprintf(stderr, "engineplaylists: identity_drop refused: no uuid\n"); return 0; }
+    sqlite3_stmt *st = prep(d, "identity_drop", "DELETE FROM DISKOS_ENGINE_PLAYLISTS WHERE ENGINE_UUID=?1 AND ENGINE_LIST_ID=?2;");
+    if(!st) return 0;
+    sqlite3_bind_text(st, 1, uuid, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 2, (sqlite3_int64)list_id);
+    return run(d, st, "identity_drop");
+}
+
+int epl_identity_drop_pid(sqlite3 *d, long pid){
+    sqlite3_stmt *st = prep(d, "identity_drop_pid", "DELETE FROM DISKOS_ENGINE_PLAYLISTS WHERE PID=?1;");
+    if(!st) return 0;
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)pid);
+    return run(d, st, "identity_drop_pid");
+}
+
+int epl_is_engine(sqlite3 *d, long pid){
+    sqlite3_stmt *st = prep(d, "is_engine", "SELECT EXISTS(SELECT 1 FROM DISKOS_ENGINE_PLAYLISTS WHERE PID=?1);");
+    if(!st) return -1;
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)pid);
+    int rc = sqlite3_step(st), r = -1;
+    if(rc == SQLITE_ROW) r = sqlite3_column_int(st, 0) != 0;
+    else fprintf(stderr, "engineplaylists: is_engine step: %s\n", sqlite3_errmsg(d));
+    sqlite3_finalize(st);
+    return r;
+}
+
+long long epl_max_pid(sqlite3 *d, int *ok){
+    int dummy; if(!ok) ok = &dummy;
+    *ok = 0;
+    sqlite3_stmt *st = prep(d, "max_pid", "SELECT COALESCE(MAX(PID),0) FROM DISKOS_ENGINE_PLAYLISTS;");
+    if(!st) return 0;
+    long long v = 0;
+    int rc = sqlite3_step(st);
+    if(rc == SQLITE_ROW){ v = sqlite3_column_int64(st, 0); *ok = 1; }
+    else fprintf(stderr, "engineplaylists: max_pid step: %s\n", sqlite3_errmsg(d));
+    sqlite3_finalize(st);
+    return v;
+}
+
+/* ---- stamp ---- */
+int epl_stamp_get(sqlite3 *d, char *out, size_t cap){
+    if(!out || cap == 0){ fprintf(stderr, "engineplaylists: stamp_get refused: no buffer\n"); return -1; }
+    out[0] = 0;
+    sqlite3_stmt *st = prep(d, "stamp_get", "SELECT V FROM DISKOS_ENGINE_META WHERE K=?1;");
+    if(!st) return -1;
+    sqlite3_bind_text(st, 1, STAMP_KEY, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st), r = -1;
+    if(rc == SQLITE_ROW){
+        const unsigned char *t = sqlite3_column_text(st, 0);
+        snprintf(out, cap, "%s", t ? (const char *)t : "");
+        r = 1;
+    } else if(rc == SQLITE_DONE) r = 0;
+    else fprintf(stderr, "engineplaylists: stamp_get step: %s\n", sqlite3_errmsg(d));
+    sqlite3_finalize(st);
+    return r;
+}
+
+int epl_stamp_set(sqlite3 *d, const char *stamp){
+    if(!stamp){ fprintf(stderr, "engineplaylists: stamp_set refused: no stamp\n"); return 0; }
+    sqlite3_stmt *st = prep(d, "stamp_set",
+        "INSERT INTO DISKOS_ENGINE_META(K,V) VALUES(?1,?2) ON CONFLICT(K) DO UPDATE SET V=excluded.V;");
+    if(!st) return 0;
+    sqlite3_bind_text(st, 1, STAMP_KEY, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, stamp, -1, SQLITE_TRANSIENT);
+    return run(d, st, "stamp_set");
+}
+
+/* ---- plan decision ---- */
+static void op_free(epl_op *o){
+    free(o->uuid); free(o->name);
+    if(o->paths) for(size_t i = 0; i < o->npaths; i++) free(o->paths[i]);
+    free(o->paths);
+}
+
+void epl_plan_free(epl_plan *p){
+    if(!p) return;
+    if(p->ops){
+        for(size_t i = 0; i < p->nops; i++) op_free(&p->ops[i]);
+        free(p->ops);
+    }
+    memset(p, 0, sizeof *p);
+}
+
+static int fill_op(epl_op *o, epl_kind kind, const char *uuid, int64_t list_id, long pid, const epl_list *l){
+    memset(o, 0, sizeof *o);
+    o->kind = kind; o->list_id = list_id; o->pid = pid;
+    o->uuid = strdup(uuid);
+    if(!o->uuid) return 0;
+    if(!l) return 1;                         /* DELETE: bare */
+    o->name = strdup(l->name);
+    if(!o->name) return 0;
+    snprintf(o->hash, sizeof o->hash, "%s", l->hash);
+    if(kind == EPL_RENAME) return 1;         /* name and hash only */
+    if(l->npaths){
+        o->paths = calloc(l->npaths, sizeof *o->paths);
+        if(!o->paths) return 0;
+        for(size_t i = 0; i < l->npaths; i++){
+            o->paths[i] = strdup(l->paths[i]);
+            if(!o->paths[i]){ o->npaths = i; return 0; }
+        }
+        o->npaths = l->npaths;
+    }
+    return 1;
+}
+
+static int has_pid(const long *pids, size_t np, long pid){
+    for(size_t i = 0; i < np; i++) if(pids[i] == pid) return 1;
+    return 0;
+}
+
+int epl_decide(const char *uuid, const epl_list *lists, size_t nl, const epl_ident *idents, size_t ni,
+               const long *pids, size_t np, epl_plan *out){
+    memset(out, 0, sizeof *out);
+    size_t max = ni + nl;
+    if(max == 0) return 1;
+    epl_op *ops = calloc(max, sizeof *ops);
+    if(!ops){ fprintf(stderr, "engineplaylists: decide: out of memory\n"); return 0; }
+    size_t n = 0;
+    /* 1. DELETEs: other library, or list gone. */
+    for(size_t i = 0; i < ni; i++){
+        int keep = 0;
+        if(!strcmp(idents[i].uuid, uuid))
+            for(size_t j = 0; j < nl; j++) if(lists[j].list_id == idents[i].list_id){ keep = 1; break; }
+        if(keep) continue;
+        if(!fill_op(&ops[n], EPL_DELETE, idents[i].uuid, idents[i].list_id, idents[i].pid, NULL)){ n++; goto oom; }
+        n++;
+    }
+    /* 2-4. Per list, in order. */
+    for(size_t j = 0; j < nl; j++){
+        const epl_ident *id = NULL;
+        for(size_t i = 0; i < ni; i++)
+            if(!strcmp(idents[i].uuid, uuid) && idents[i].list_id == lists[j].list_id){ id = &idents[i]; break; }
+        epl_kind k; long pid = 0;
+        if(!id || !has_pid(pids, np, id->pid)) k = EPL_CREATE;
+        else {
+            pid = id->pid;
+            if(strcmp(id->hash, lists[j].hash)) k = EPL_REPLACE;
+            else if(strcmp(id->name, lists[j].name)) k = EPL_RENAME;
+            else continue;
+        }
+        if(!fill_op(&ops[n], k, uuid, lists[j].list_id, pid, &lists[j])){ n++; goto oom; }
+        n++;
+    }
+    if(n == 0){ free(ops); return 1; }
+    out->ops = ops; out->nops = n;
+    return 1;
+oom:
+    fprintf(stderr, "engineplaylists: decide: out of memory\n");
+    for(size_t i = 0; i < n; i++) op_free(&ops[i]);
+    free(ops);
+    memset(out, 0, sizeof *out);
+    return 0;
+}
+
+/* ---- apply gate ---- */
+epl_gate epl_apply_gate(int local, int scanning, uint64_t gen_now, uint64_t gen_plan, long open_pid, long op_pid){
+    if(!local || scanning || gen_now != gen_plan) return EPL_ABANDON;
+    if(op_pid > 0 && op_pid == open_pid) return EPL_SKIP_OP;
+    return EPL_GO;
+}
