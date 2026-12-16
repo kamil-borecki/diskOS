@@ -29,6 +29,7 @@ static int g_row_height = 52;
 
 static lv_obj_t *g_list;
 static lv_obj_t *g_title;
+static lv_obj_t *g_pltools, *g_plsearch_lbl, *g_plfilter_lbl;
 static lv_obj_t *g_az_btn;    /* "A-Z" button -> opens the letter grid */
 static lv_obj_t *g_grid;      /* full alphabet grid overlay */
 static lv_obj_t *g_lhint = NULL, *g_lhint_lbl = NULL;  /* rim-scroll A-Z position hint */
@@ -69,7 +70,10 @@ static mdb_song_t *g_favs = NULL;
 static char (*g_plnames)[MDB_STR] = NULL;   /* dynamic: grown to the real playlist count (no 64 cap) */
 static long *g_plids = NULL;
 static int  *g_plcounts = NULL;
+static unsigned char *g_plengine = NULL;
 static int   g_plcap = 0;                    /* allocated slots in g_plnames/g_plids/g_plcounts */
+static char  g_plsearch[MDB_STR];
+static int   g_plengine_only;
 
 /* Streamed list fill: building all song rows at once froze the UI for seconds, so
  * we render the first screenful immediately and stream the rest in via a timer
@@ -81,6 +85,39 @@ static int g_jump_dy, g_jump_rest;   /* the pending jump keeps its row dy px bel
 
 static void library_reload(void);
 static void place_forget(void);
+
+static void pltools_update(void){
+    int show = g_view == VIEW_PLAYLISTS;
+    if(g_pltools){
+        if(show) lv_obj_remove_flag(g_pltools, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(g_pltools, LV_OBJ_FLAG_HIDDEN);
+    }
+    if(g_list){
+        lv_obj_set_y(g_list, show ? 116 : LIST_Y);
+        lv_obj_set_height(g_list, show ? 206 : LIST_H);
+    }
+    if(g_plsearch_lbl){
+        char text[MDB_STR + 8];
+        snprintf(text, sizeof text, "%s", g_plsearch[0] ? g_plsearch : tr("Search playlists"));
+        lv_label_set_text(g_plsearch_lbl, text);
+    }
+    if(g_plfilter_lbl) lv_label_set_text(g_plfilter_lbl, g_plengine_only ? "Engine" : "All");
+}
+static void plsearch_done(const char *text){
+    if(text) snprintf(g_plsearch, sizeof g_plsearch, "%s", text);
+    pltools_update();
+    library_reload();
+}
+static void plsearch_cb(lv_event_t *e){
+    if(lv_event_get_code(e)==LV_EVENT_CLICKED)
+        kbinput_open_validated("Search playlists", g_plsearch, plsearch_done, NULL);
+}
+static void plfilter_cb(lv_event_t *e){
+    if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
+    g_plengine_only = !g_plengine_only;
+    pltools_update();
+    library_reload();
+}
 
 static char first_letter(const char *s){
     while(*s==' ') s++;
@@ -385,7 +422,8 @@ static void row_text(int i, const char **top, const char **sub, char *right, siz
     }
     if(g_view==VIEW_PLAYLISTS){
         if(!i) *top = tr_sym(LV_SYMBOL_PLUS, "New Playlist");
-        else { *top = g_plnames[i-1]; snprintf(right, cap, "%d", g_plcounts[i-1]); }
+        else { *top = g_plnames[i-1]; *sub = g_plengine[i-1] ? "ENGINE OS" : NULL;
+               snprintf(right, cap, "%d", g_plcounts[i-1]); }
         return;
     }
     if(g_view==VIEW_ALBUMS || g_view==VIEW_ARTISTS || g_view==VIEW_GENRES){
@@ -744,6 +782,7 @@ _Static_assert(sizeof(VIEW_TITLE)/sizeof(VIEW_TITLE[0]) == VIEW_COUNT, "VIEW_TIT
 
 static void library_reload_read(void){
     if(!g_list) return;
+    pltools_update();
     if(g_lhint){ lv_obj_add_flag(g_lhint, LV_OBJ_FLAG_HIDDEN); g_lhint_ch = 0; if(g_lhint_timer) lv_timer_pause(g_lhint_timer); }  /* don't leave a stale A-Z hint across views */
     fill_stop();              /* cancel any in-flight stream before wiping rows */
     lv_obj_clean(g_list);
@@ -887,12 +926,26 @@ static void library_reload_read(void){
             char (*nn)[MDB_STR] = realloc(g_plnames, (size_t)num*MDB_STR);
             long  *ni           = realloc(g_plids,   (size_t)num*sizeof(long));
             int   *nc           = realloc(g_plcounts, (size_t)num*sizeof(int));
+            unsigned char *ne   = realloc(g_plengine, (size_t)num*sizeof(unsigned char));
             if(nc) g_plcounts = nc;
+            if(ne) g_plengine = ne;
             if(nn) g_plnames = nn;
             if(ni) g_plids   = ni;
-            if(nn && ni && nc) g_plcap = num;
+            if(nn && ni && nc && ne) g_plcap = num;
         }
-        int n = (g_plcap > 0 && g_plnames && g_plids && g_plcounts) ? mdb_playlists_counted(g_plnames, g_plids, g_plcounts, g_plcap) : 0;
+        int n = (g_plcap > 0 && g_plnames && g_plids && g_plcounts && g_plengine)
+              ? mdb_playlists_meta(g_plnames, g_plids, g_plcounts, g_plengine, g_plcap) : 0;
+        int out = 0;
+        for(int i=0;i<n;i++){
+            if(g_plengine_only && !g_plengine[i]) continue;
+            if(g_plsearch[0] && !strcasestr(g_plnames[i], g_plsearch)) continue;
+            if(out != i){
+                snprintf(g_plnames[out], MDB_STR, "%s", g_plnames[i]);
+                g_plids[out] = g_plids[i]; g_plcounts[out] = g_plcounts[i]; g_plengine[out] = g_plengine[i];
+            }
+            out++;
+        }
+        n = out;
         g_count = n + 1;
         fill_start(g_count);
 
@@ -1200,6 +1253,29 @@ void library_create(lv_obj_t *root){
     lv_obj_set_scrollbar_mode(g_list, LV_SCROLLBAR_MODE_OFF);
     lv_obj_add_flag(g_list, LV_OBJ_FLAG_SCROLL_MOMENTUM);
     lv_obj_add_event_cb(g_list, list_scroll_cb, LV_EVENT_SCROLL_BEGIN, NULL);
+
+    /* Playlist-only toolbar. Search opens the shared keyboard; Engine toggles an origin filter. */
+    g_pltools = lv_obj_create(root);
+    lv_obj_remove_style_all(g_pltools);
+    lv_obj_set_pos(g_pltools, 30, 70); lv_obj_set_size(g_pltools, 286, 40);
+    lv_obj_clear_flag(g_pltools, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(g_pltools, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_t *search = lv_button_create(g_pltools);
+    lv_obj_remove_style_all(search); lv_obj_set_pos(search, 0, 0); lv_obj_set_size(search, 198, 40);
+    lv_obj_set_style_radius(search, 12, 0); lv_obj_set_style_bg_color(search, TC(SURFACE), 0);
+    lv_obj_set_style_bg_opa(search, LV_OPA_COVER, 0);
+    ui_on(search, plsearch_cb, LV_EVENT_CLICKED, NULL, "library.playlist_search", UI_CORE);
+    g_plsearch_lbl = indic_label_create(search); lv_obj_set_width(g_plsearch_lbl, 170);
+    lv_label_set_long_mode(g_plsearch_lbl, LV_LABEL_LONG_DOT); lv_obj_set_style_text_font(g_plsearch_lbl, TF(USER_14), 0);
+    lv_obj_set_style_text_color(g_plsearch_lbl, TC(TEXT_SECONDARY), 0); lv_obj_center(g_plsearch_lbl);
+    lv_obj_t *filter = lv_button_create(g_pltools);
+    lv_obj_remove_style_all(filter); lv_obj_set_pos(filter, 204, 0); lv_obj_set_size(filter, 82, 40);
+    lv_obj_set_style_radius(filter, 12, 0); lv_obj_set_style_bg_color(filter, TC(SURFACE_RAISED), 0);
+    lv_obj_set_style_bg_opa(filter, LV_OPA_COVER, 0);
+    ui_on(filter, plfilter_cb, LV_EVENT_CLICKED, NULL, "library.playlist_engine_filter", UI_CORE);
+    g_plfilter_lbl = indic_label_create(filter); lv_obj_set_style_text_font(g_plfilter_lbl, TF(UI_14), 0);
+    lv_obj_set_style_text_color(g_plfilter_lbl, TC(TEXT_PRIMARY), 0); lv_obj_center(g_plfilter_lbl);
+    pltools_update();
 
     /* "A-Z" button (bottom-right) opens the alphabet grid */
     g_az_btn = lv_button_create(root);

@@ -185,6 +185,7 @@ static void np_sides_on_cover(const np_parts_t *p, int times_y){
     lv_obj_update_layout(p->root);
     lv_obj_t *k[3] = { p->mode, p->fav, p->sleep };
     for(int i = 0; i < 3; i++) lv_obj_set_y(k[i], NP_SIDES_Y);
+    lv_obj_set_y(p->add_playlist, NP_SIDES_Y - 44);
     if(times_y > 0){ lv_obj_set_y(p->elapsed, times_y); lv_obj_set_y(p->sep, times_y); lv_obj_set_y(p->remain, times_y); }
 }
 /* Now Playing's title/artist/album rows moved as a block (y of each label's top): used where a theme's play key sits
@@ -1016,13 +1017,14 @@ static void term_np(const np_parts_t *p){
     }
     lv_obj_set_style_text_color(p->pp, TC(ACCENT_PRIMARY), 0);
     /* mode / fav / sleep as a row of keys */
-    lv_obj_t *k[4] = { p->mode, p->fav, p->sleep, p->beam };
-    for(int i = 0; i < 4; i++){ lv_obj_set_size(k[i], 50, 40); term_key(k[i]); lv_obj_set_ext_click_area(k[i], 4); }
+    lv_obj_t *k[5] = { p->mode, p->fav, p->sleep, p->beam, p->add_playlist };
+    for(int i = 0; i < 5; i++){ lv_obj_set_size(k[i], 50, 40); term_key(k[i]); lv_obj_set_ext_click_area(k[i], 4); }
     /* the moon replaces the heart for audiobooks (ui.c): they share the middle slot; Beam is the third key */
     lv_obj_align(p->mode, LV_ALIGN_TOP_MID, -64, 272);
     lv_obj_align(p->fav, LV_ALIGN_TOP_MID, 0, 272);
     lv_obj_align(p->sleep, LV_ALIGN_TOP_MID, 0, 272);
     lv_obj_align(p->beam, LV_ALIGN_TOP_MID, 64, 272);
+    lv_obj_align(p->add_playlist, LV_ALIGN_TOP_MID, 0, 126);
 }
 static void term_qs(const qs_parts_t *p){
     lv_obj_t *prompt = term_text(p->root, "$ quick", TC(TEXT_SECONDARY), 0, 26);
@@ -2449,6 +2451,7 @@ static void bauh_np(const np_parts_t *p){
     lv_obj_set_size(p->mode, 38, 36); lv_obj_align(p->mode, LV_ALIGN_TOP_LEFT, 186, 36);   /* y 36: the heart's box; three keys of 38 */
     lv_obj_set_size(p->fav, 38, 36);  lv_obj_align(p->fav, LV_ALIGN_TOP_LEFT, 227, 36);    /* with Beam (18) in the third, all of them  */
     lv_obj_set_size(p->sleep, 38, 36); lv_obj_align(p->sleep, LV_ALIGN_TOP_LEFT, 227, 36); /* inside the glass (the last ends at x 306) */
+    lv_obj_set_size(p->add_playlist, 38, 36); lv_obj_align(p->add_playlist, LV_ALIGN_TOP_LEFT, 227, 0);
     lv_obj_set_size(p->beam, 38, 36); lv_obj_align(p->beam, LV_ALIGN_TOP_LEFT, 268, 36);
     lv_obj_add_flag(p->dots[0], LV_OBJ_FLAG_HIDDEN); lv_obj_add_flag(p->dots[1], LV_OBJ_FLAG_HIDDEN);
 }
@@ -2957,7 +2960,8 @@ static void zine_np(const np_parts_t *p){
     lv_obj_set_size(p->mode, 40, 36); lv_obj_align(p->mode, LV_ALIGN_TOP_MID, -118, 136);
     lv_obj_set_size(p->fav, 40, 36);  lv_obj_align(p->fav, LV_ALIGN_TOP_MID, 118, 136);
     lv_obj_set_size(p->sleep, 40, 36); lv_obj_align(p->sleep, LV_ALIGN_TOP_MID, 118, 136);
-    lv_obj_set_size(p->beam, 40, 36); lv_obj_align(p->beam, LV_ALIGN_TOP_MID, 118, 94);    /* 18: above the heart: below it the title runs */
+    lv_obj_set_size(p->add_playlist, 40, 36); lv_obj_align(p->add_playlist, LV_ALIGN_TOP_MID, 118, 94);
+    lv_obj_set_size(p->beam, 40, 36); lv_obj_align(p->beam, LV_ALIGN_TOP_MID, 118, 52);
     lv_obj_add_flag(p->dots[0], LV_OBJ_FLAG_HIDDEN); lv_obj_add_flag(p->dots[1], LV_OBJ_FLAG_HIDDEN);
 }
 /* AirPlay receiving: AIRPLAY on a strip of yellow tape, the cover taped on, the glitch title, an empty highlighter bar,

@@ -109,7 +109,7 @@ typedef struct {
  * ui_np_seek_line), times. REACHABLE: fav, sleep (they may move, e.g. into the NP menu, only with a replacement path).
  * DECORATIVE: backdrop, cover art, dots, the separator. The cover's tap box follows wherever the cover is. */
 typedef struct {
-    lv_obj_t *root, *backdrop, *ring, *cover, *cover_img, *cover_note, *fav, *fav_icon, *sleep, *sleep_icon, *mode,
+    lv_obj_t *root, *backdrop, *ring, *cover, *cover_img, *cover_note, *fav, *fav_icon, *add_playlist, *sleep, *sleep_icon, *mode,
              *mode_icon, *mode_one, *title, *artist, *album, *prev, *pp, *next, *elapsed, *sep, *remain, *dots[2];
     lv_obj_t *pos;   /* the queue position on its own line: hidden unless a theme shows it (then the album line drops it) */
     lv_obj_t *beam;  /* the Beam button (CORE, always shown): a theme may move and restyle it but never drop it; glyph = its first child */

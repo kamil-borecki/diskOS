@@ -173,8 +173,7 @@ static void ctx_artist_cb(lv_event_t *e){
     library_open_artist(a); screen_show(SCR_LIBRARY);
 }
 static void plpick_reload(void);
-static void ctx_addpl_cb(lv_event_t *e){
-    if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
+void npmenu_add_to_playlist(void){
     if(ui_receiver_active()){ ui_toast("Return to Local first"); return; }
     if(!g_path[0]){ ui_toast("No song to add"); return; }   /* nothing playing/loaded */
     /* read the player's pos_id NOW (not the value cached at the last refresh): a track change since then would name the wrong row */
@@ -183,6 +182,9 @@ static void ctx_addpl_cb(lv_event_t *e){
     plpick_set_song(g_path, g_pos_id, now.have_track ? now.title : "");   /* add the current track (just that CUE/ISO track if it is one) */
     plpick_reload();                  /* refresh the playlist list */
     screen_show(SCR_PLPICK);
+}
+static void ctx_addpl_cb(lv_event_t *e){
+    if(lv_event_get_code(e)==LV_EVENT_CLICKED) npmenu_add_to_playlist();
 }
 static void ctx_fav_cb(lv_event_t *e){
     if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;

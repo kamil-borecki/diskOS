@@ -3788,12 +3788,13 @@ int mdb_playlist_num(void){
 
 /* counts (optional) gets each playlist's track count from the same query, so a listing that shows counts
  * needs no per-playlist COUNT(*). */
-static int playlists_list(char names[][MDB_STR], long *ids, int *counts, int cap, int exclude_engine){
+static int playlists_list(char names[][MDB_STR], long *ids, int *counts, unsigned char *engine, int cap, int exclude_engine){
     sqlite3 *d = db(); if(!d) return 0;
     sqlite3_stmt *st;
     const char *q = counts
-        ? "SELECT p.NAME,p.ID,COUNT(m.PLAYLIST_ID) FROM PLAYLIST_INFO p LEFT JOIN CUSTOM_PLAYLIST m "
-          "ON m.PLAYLIST_ID=p.ID WHERE p.NAME<>? GROUP BY p.ID ORDER BY p.ADD_TIME,p.ID;"
+        ? "SELECT p.NAME,p.ID,COUNT(m.PLAYLIST_ID),EXISTS(SELECT 1 FROM DISKOS_ENGINE_PLAYLISTS e WHERE e.PID=p.ID) "
+          "FROM PLAYLIST_INFO p LEFT JOIN CUSTOM_PLAYLIST m ON m.PLAYLIST_ID=p.ID "
+          "WHERE p.NAME<>? GROUP BY p.ID ORDER BY p.ADD_TIME,p.ID;"
         : exclude_engine
         ? "SELECT NAME,ID FROM PLAYLIST_INFO WHERE NAME<>? AND ID NOT IN (SELECT PID FROM DISKOS_ENGINE_PLAYLISTS) "
           "ORDER BY ADD_TIME,ID;"
@@ -3805,6 +3806,7 @@ static int playlists_list(char names[][MDB_STR], long *ids, int *counts, int cap
         snprintf(names[n], MDB_STR, "%s", colt(st,0)); trim(names[n]);
         ids[n] = (long)sqlite3_column_int64(st,1);
         if(counts) counts[n] = sqlite3_column_int(st,2);
+        if(engine) engine[n] = counts ? (unsigned char)(sqlite3_column_int(st,3) != 0) : 0;
         n++;
     }
     sqlite3_finalize(st);
@@ -3813,10 +3815,13 @@ static int playlists_list(char names[][MDB_STR], long *ids, int *counts, int cap
 
 /* Library keeps listing Engine playlists (counted); the Add to Playlist picker does not (they are read-only). */
 int mdb_playlists_counted(char names[][MDB_STR], long *ids, int *counts, int cap){
-    return playlists_list(names, ids, counts, cap, 0);
+    return playlists_list(names, ids, counts, NULL, cap, 0);
+}
+int mdb_playlists_meta(char names[][MDB_STR], long *ids, int *counts, unsigned char *engine, int cap){
+    return playlists_list(names, ids, counts, engine, cap, 0);
 }
 int mdb_playlists(char names[][MDB_STR], long *ids, int cap){
-    return playlists_list(names, ids, NULL, cap, 1);
+    return playlists_list(names, ids, NULL, NULL, cap, 1);
 }
 
 int mdb_search(const char *q, const mdb_song_t **out, int cap){

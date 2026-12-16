@@ -78,6 +78,7 @@ static lv_obj_t *btn_next;
 static lv_obj_t *btn_fav;
 static lv_obj_t *fav_icon;       /* rating number; name retained for the theme layout contract */
 static lv_obj_t *rating_star;
+static lv_obj_t *btn_add_playlist;
 static lv_obj_t *btn_sleep;    /* audiobook sleep-timer moon (occupies the heart slot for books) */
 static lv_obj_t *sleep_icon;
 static int g_np_rating, g_np_have, g_rating_px, g_rating_py;
@@ -437,6 +438,8 @@ int ui_np_seek_press(int x, int y){
     lv_point_t p = { .x = x, .y = y };
     if(btn_beam && !lv_obj_has_flag(btn_beam, LV_OBJ_FLAG_HIDDEN) &&
        lv_obj_hit_test(btn_beam, &p)) return 0;
+    if(btn_add_playlist && !lv_obj_has_flag(btn_add_playlist, LV_OBJ_FLAG_HIDDEN) &&
+       lv_obj_hit_test(btn_add_playlist, &p)) return 0;
     if(btn_mode && !lv_obj_has_flag(btn_mode, LV_OBJ_FLAG_HIDDEN) &&
        lv_obj_hit_test(btn_mode, &p)) return 0;
     if(y < 40) return 0;                          /* top drawer zone */
@@ -1156,6 +1159,11 @@ static void rating_click_cb(lv_event_t *e)
         }
         npmenu_rate_open();
     }
+}
+
+static void add_playlist_click_cb(lv_event_t *e)
+{
+    if(lv_event_get_code(e) == LV_EVENT_CLICKED) npmenu_add_to_playlist();
 }
 
 /* 18 (decision 84): the Beam button is on Now Playing with or without Wi-Fi or a track. A tap opens the Beam picker (its no-Wi-Fi state says why
@@ -3415,6 +3423,19 @@ void ui_create(lv_obj_t *root)
     lv_obj_add_flag(fav_icon, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(btn_fav, LV_OBJ_FLAG_HIDDEN);   /* shown once a track loads */
 
+    /* Add the current track to a playlist. It sits directly above the rating star. */
+    btn_add_playlist = lv_button_create(scr);
+    lv_obj_remove_style_all(btn_add_playlist);
+    lv_obj_set_size(btn_add_playlist, 44, 44);
+    lv_obj_align(btn_add_playlist, LV_ALIGN_TOP_MID, 118, 82);
+    lv_obj_add_flag(btn_add_playlist, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
+    ui_on(btn_add_playlist, add_playlist_click_cb, LV_EVENT_CLICKED, NULL, "ui.add_playlist", UI_CORE);
+    lv_obj_t *add_playlist_icon = lv_label_create(btn_add_playlist);
+    lv_obj_set_style_text_font(add_playlist_icon, TF(UI_28), LV_PART_MAIN);
+    lv_obj_set_style_text_color(add_playlist_icon, accent, LV_PART_MAIN);
+    lv_label_set_text(add_playlist_icon, LV_SYMBOL_PLUS);
+    lv_obj_center(add_playlist_icon);
+
     /* Audiobook sleep-timer moon - occupies the heart slot for books (heart is hidden for them). */
     btn_sleep = lv_button_create(scr);
     lv_obj_remove_style_all(btn_sleep);
@@ -3562,7 +3583,7 @@ void ui_create(lv_obj_t *root)
     }
 
     if(theme_kit()->nowplaying){                   /* the active theme lays Now Playing out its own way */
-        np_parts_t np = { scr, backdrop, ring, cover, cover_img, cover_note, btn_fav, fav_icon, btn_sleep, sleep_icon,
+        np_parts_t np = { scr, backdrop, ring, cover, cover_img, cover_note, btn_fav, fav_icon, btn_add_playlist, btn_sleep, sleep_icon,
                           btn_mode, mode_icon, mode_one, title, artist, album, btn_prev, btn_pp, btn_next, t_elapsed,
                           t_sep, t_remain, { dots[0], dots[1] }, album_pos, btn_beam };
         theme_kit()->nowplaying(&np);
@@ -3698,6 +3719,7 @@ void ui_update(const track_state_t *st)
         g_np_curpath[0] = '\0';
         np_rating_refresh(NULL, 0, 1);
         if(btn_sleep) lv_obj_add_flag(btn_sleep, LV_OBJ_FLAG_HIDDEN);   /* no track -> hide the sleep moon too */
+        if(btn_add_playlist) lv_obj_add_flag(btn_add_playlist, LV_OBJ_FLAG_HIDDEN);
         ui_np_close_overlays();   /* no track -> dismiss any open sleep popover */
         g_track_dur = 0;
         set_progress_changed(0);
@@ -3765,12 +3787,15 @@ void ui_update(const track_state_t *st)
         np_transport_glyphs(is_book);
         if(is_book){
             lv_obj_add_flag(btn_fav, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(btn_add_playlist, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(btn_mode, LV_OBJ_FLAG_HIDDEN);
             lv_obj_remove_flag(btn_sleep, LV_OBJ_FLAG_HIDDEN);   /* moon replaces the heart for books */
             int armed = ui_sleep_state(NULL);                   /* accent the moon while a timer is set */
             lv_obj_set_style_text_color(sleep_icon, armed ? accent : TC(TEXT_MUTED), LV_PART_MAIN);
         } else {
             lv_obj_remove_flag(btn_mode, LV_OBJ_FLAG_HIDDEN);
+            if(st->have_track && playback_source() == PB_SRC_LOCAL) lv_obj_remove_flag(btn_add_playlist, LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_add_flag(btn_add_playlist, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(btn_sleep, LV_OBJ_FLAG_HIDDEN);
             ui_np_close_overlays();   /* not a book -> dismiss any open sleep popover (its context is gone) */
         }
