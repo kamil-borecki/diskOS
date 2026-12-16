@@ -13,6 +13,12 @@ Plan: `docs/superpowers/plans/2026-12-16-engine-playlists.md`. Branch `star-rati
 7. Ruling 7: engineplaylists.c was added to APP_SRCS in Task 5 so every commit links; Task 6 added eplapply.c.
 8. Ruling 8: the device build (tools/build-ui-docker.sh) needs Kamil's stock sysroot and FFmpeg archive; verified here by syntax and object link checks only.
 9. Ruling 9: media_gen captured after epl_prepare (plan text) left for the final review.
+10. Ruling 10: the docs, not the code, were corrected for playlists during a blocked ratings sync: playlists only read Engine and need no backup, so they keep updating.
+11. Ruling 11: Engine fills use `mdb_engine_playlist_add_paths` (identity-checked, without PL_NODUP) plus per-list path de-dup in `epl_prepare`; no index on the shared CUSTOM_PLAYLIST table (it would change the player's order).
+12. Ruling 12: the final review's recommended items were taken in the same fix wave (create guard, five tests, logging, sync request after a failed unit, wait instead of skip mid-fill, O(n log n) chain order, TOUR wording).
+13. Ruling 13: the sync request after a failed-retry stop is capped at 3 in a row, reset when an apply completes, so a permanently failing unit cannot re-plan every ~2 s.
+14. Ruling 14 (open): if stock gives a new list the LIST_ID of an Engine list deleted in the same stock session, diskOS still treats it as Engine (registry step -1 sees an index row, step 1 sees PLAYLIST_INFO); stock's id allocation is unverified, so this waits for device item 9. If it happens, a later Engine change could clear that stock list.
+15. Ruling 15 (open): the registry sync now also deletes from DISKOS_ENGINE_PLAYLISTS, so it depends on that table existing; `db()` creates it on every open.
 
 ## Deferred minor findings (for Kamil and the final review)
 
@@ -70,5 +76,5 @@ Not run by the builder. Results to be filled in; measured numbers are empty.
   6. On the Mixstream: rename one list, add a track to another, delete a third. With the card back, all three changes show and the deleted one is gone. Result: ______
   7. His own playlists are unchanged (names and songs). Result: ______
   8. With Beam on, nothing is applied; after returning to Local and a wake, the changes are applied. Result: ______
-  9. In the stock UI delete an Engine list, create a stock list, return to diskOS: the new stock list is not read-only and appears in Add to Playlist. Result: ______
+  9. In the stock UI delete the most recently imported Engine list, then create a stock list, return to diskOS: the new stock list is not read-only and appears in Add to Playlist. Note the new list's LIST_ID and whether it equals the deleted list's (Ruling 14). Result: ______
   10. Record the first-import time on the device for all lists (a shipping gate, not only Task 1's single list). Result: ______
