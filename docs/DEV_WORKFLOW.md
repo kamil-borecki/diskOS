@@ -6,16 +6,22 @@ restores the selected signed update or flashed build.
 
 ## 1. Build the binary
 
-Use the pinned Docker builder (Linux and macOS, Intel or Apple Silicon):
+Use the pinned Docker builder (Linux and macOS, Intel or Apple Silicon). The embedded stock
+decoder additionally needs the verified FFmpeg 4.2.2 archive and a sysroot extracted from the
+user's own stock V2.57 firmware; neither stock input is distributed by this repository.
+
+The default local layout is `ui/vendor-src/ffmpeg/ffmpeg-4.2.2.tar.xz` and
+`ui/.build-cache/fixtures/v257/`. From the repository root:
 
 ```sh
-cd ui
-docker build -t diskos-ui-builder .
-docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/src" diskos-ui-builder
+sh tools/build-ui-docker.sh
 ```
 
-This produces a static `mq_ui` for `mipsel-linux-musl`. LVGL is vendored, so nothing else is needed.
-See [`ui/README.md`](../ui/README.md) for the toolchain details and a from-scratch (non-Docker) build.
+Set `STOCK_AV_HEADERS` and `STOCK_SYSROOT` to override those locations. The wrapper builds the
+image, mounts the repository fonts and persistent cache, and runs the container with the host
+uid/gid. This produces the static `ui/mq_ui` for `mipsel-linux-musl`.
+See [`ui/README.md`](../ui/README.md) for required stock files, toolchain details and a
+from-scratch (non-Docker) build.
 
 ## 2. Get a shell on the device
 
