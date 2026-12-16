@@ -16,22 +16,35 @@ static void ascending(const epl_link *items, size_t n, int64_t *out){
     qsort(out, n, sizeof *out, cmp_i64);
 }
 
+typedef struct { int64_t next; size_t idx; } by_next_t;
+static int cmp_by_next(const void *a, const void *b){
+    const by_next_t *x = a, *y = b;
+    if(x->next != y->next) return x->next < y->next ? -1 : 1;
+    return x->idx < y->idx ? -1 : x->idx > y->idx;
+}
+
+/* O(n log n): the predecessor of X is the item whose next == X, found by binary search in a copy sorted by next. */
 int epl_chain_order(const epl_link *items, size_t n, int64_t *out){
     if(n == 0) return 1;
     size_t tail = n, tails = 0;
     for(size_t i = 0; i < n; i++) if(items[i].next == 0){ tail = i; tails++; }
     if(tails != 1) goto broken;
-    /* Walk back from the tail; predecessor of X is the item whose next == X. A step that finds
-     * none or more than one predecessor, or runs past n steps, means a broken chain. */
+    by_next_t *bn = malloc(n * sizeof *bn);
+    if(!bn) goto broken;
+    for(size_t i = 0; i < n; i++){ bn[i].next = items[i].next; bn[i].idx = i; }
+    qsort(bn, n, sizeof *bn, cmp_by_next);
+    /* Walk back from the tail. A step that finds none or more than one predecessor, or runs past n steps,
+     * means a broken chain. */
     size_t cur = tail;
     for(size_t k = n; k-- > 0;){
         out[k] = items[cur].id;
         if(k == 0) break;
-        size_t pred = n, found = 0;
-        for(size_t j = 0; j < n; j++) if(items[j].next == items[cur].id){ pred = j; found++; }
-        if(found != 1) goto broken;
-        cur = pred;
+        size_t lo = 0, hi = n;
+        while(lo < hi){ size_t m = lo + (hi - lo) / 2; if(bn[m].next < items[cur].id) lo = m + 1; else hi = m; }
+        if(lo >= n || bn[lo].next != items[cur].id || (lo + 1 < n && bn[lo + 1].next == items[cur].id)){ free(bn); goto broken; }
+        cur = bn[lo].idx;
     }
+    free(bn);
     /* All n slots were filled by n distinct predecessor steps only if ids are distinct; verify. */
     int64_t *chk = malloc(n * sizeof *chk), *asc = malloc(n * sizeof *asc);
     int ok = 0;
@@ -388,7 +401,7 @@ typedef struct {
     const char *titles[EPL_MAX_DEPTH];
     kept_t *kept; size_t nkept, capkept;
     size_t entries, foreign, unmatched;
-    int oom;
+    int oom, warned_zero;
 } walk_t;
 
 static int cmp_pl_id(const void *a, const void *b){
@@ -419,6 +432,29 @@ static size_t lb_parent(const walk_t *w, int64_t parent){
     return lo;
 }
 
+/* Keep the first occurrence of each path, in order. O(n log n): sort indices by (path, index), mark every later repeat,
+ * compact. Returns the new count; on out of memory returns n unchanged and sets *oom. */
+typedef struct { const char *path; size_t idx; } pi_t;
+static int cmp_pi(const void *a, const void *b){
+    const pi_t *x = a, *y = b;
+    int c = strcmp(x->path, y->path);
+    if(c) return c;
+    return x->idx < y->idx ? -1 : x->idx > y->idx;
+}
+static size_t dedup_paths(const char **paths, size_t n, int *oom){
+    if(n < 2) return n;
+    pi_t *v = malloc(n * sizeof *v);
+    unsigned char *drop = calloc(n, 1);
+    if(!v || !drop){ free(v); free(drop); *oom = 1; return n; }
+    for(size_t i = 0; i < n; i++){ v[i].path = paths[i]; v[i].idx = i; }
+    qsort(v, n, sizeof *v, cmp_pi);
+    for(size_t i = 1; i < n; i++) if(!strcmp(v[i].path, v[i - 1].path)) drop[v[i].idx] = 1;
+    size_t k = 0;
+    for(size_t i = 0; i < n; i++) if(!drop[i]) paths[k++] = paths[i];
+    free(v); free(drop);
+    return k;
+}
+
 /* Entities of one list: order the whole chain, then drop the other library's and the unmatched. Keeps the
  * list when at least one path remains. */
 static void visit_list(walk_t *w, const pl_t *p, size_t depth){
@@ -446,6 +482,8 @@ static void visit_list(walk_t *w, const pl_t *p, size_t depth){
         paths[np++] = path;
     }
     free(lk); free(ord);
+    np = dedup_paths(paths, np, &w->oom);   /* a track twice in one list is added once: the fill adds no duplicate check */
+    if(w->oom){ free(paths); return; }
     if(np == 0){ free(paths); return; }
     char buf[EPL_JOIN_CAP];
     w->titles[depth - 1] = p->title;
@@ -486,6 +524,12 @@ static void walk(walk_t *w, int64_t parent, size_t depth){
     for(size_t i = 0; i < n && !w->oom; i++){
         pl_t *c = pl_find(w, ord[i]);
         if(!c) continue;
+        if(c->id == 0){   /* 0 is the root's parent key: entering it would walk the whole tree again */
+            c->seen = 1;
+            if(!w->warned_zero){ w->warned_zero = 1; fprintf(stderr, "engineplaylists: list 0 skipped: id 0 is the root\n"); }
+            continue;
+        }
+        if(c->seen) continue;   /* each list is visited once */
         c->seen = 1;
         if(depth >= EPL_MAX_DEPTH){
             fprintf(stderr, "engineplaylists: list %lld skipped: nested deeper than %d\n", (long long)c->id, EPL_MAX_DEPTH);

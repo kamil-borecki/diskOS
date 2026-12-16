@@ -11,12 +11,14 @@
 #include "eplapply.h"
 #include "musicdb.h"
 #include "playback.h"
+#include "ratings.h"
 #include "remote_backend.h"
 #include "scanner.h"
 #include "sdio.h"
 #include "screens.h"
 #include "i18n.h"
 
+#define EPL_RETRY_STOPS 3   /* passes requested after consecutive failed stops */
 #define EPL_TRIES 5   /* attempts per unit: song.db's UI connection has busy_timeout 0, so a passing lock fails one */
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -33,10 +35,12 @@ static struct {               /* UI thread only */
     size_t off;               /* paths already added for the current op */
     long pid;                 /* pid of the current op's playlist; 0 until a CREATE has run */
     int tries;                /* failed attempts of the current unit */
+    int waited;               /* the current op's wait for a closed view is logged */
     int complete;             /* no op skipped so far */
     int changed;              /* some unit succeeded */
 } g_a;
 static lv_timer_t *g_timer;
+static int g_failed_stops;    /* consecutive applies that stopped on a failed unit; UI thread only */
 
 int epl_ui_busy(void){
     pthread_mutex_lock(&g_mu);
@@ -63,7 +67,7 @@ static const char *kind_name(epl_kind k){
 }
 
 static void next_op(void){
-    g_a.op++; g_a.phase = PH_START; g_a.off = 0; g_a.pid = 0; g_a.tries = 0;
+    g_a.op++; g_a.phase = PH_START; g_a.off = 0; g_a.pid = 0; g_a.tries = 0; g_a.waited = 0;
 }
 
 /* Every exit: free the plan, delete the timer, clear busy. */
@@ -111,7 +115,7 @@ static int do_unit(const epl_op *op){
     if(g_a.phase == PH_FILL){
         size_t k = op->npaths - g_a.off;
         if(k > EPL_SLICE) k = EPL_SLICE;
-        if(mdb_playlist_add_paths(g_a.pid, (const char *const *)op->paths + g_a.off, (int)k) < 0) return 0;
+        if(mdb_engine_playlist_add_paths(g_a.pid, (const char *const *)op->paths + g_a.off, (int)k) < 0) return 0;
         g_a.off += k;
         if(g_a.off >= op->npaths) g_a.phase = PH_FINISH;
         return 1;
@@ -128,6 +132,7 @@ static void tick(lv_timer_t *t){
         if(g_a.complete && !mdb_engine_playlists_stamp_set(g_a.plan.stamp))
             fprintf(stderr, "engineplaylists: stamp not stored\n");
         if(g_a.changed) ui_toast(tr("Engine playlists updated"));
+        g_failed_stops = 0;
         apply_end();
         return;
     }
@@ -142,15 +147,31 @@ static void tick(lv_timer_t *t){
         return;
     }
     if(g == EPL_SKIP_OP){
+        /* An op that has already created or cleared its playlist waits for the view to close, so the list is not left
+         * partly filled; one that has not started is skipped (the next plan retries it). */
+        if(g_a.phase != PH_START){
+            if(!g_a.waited){
+                g_a.waited = 1;
+                fprintf(stderr, "engineplaylists: %s pid %ld waits: its playlist view is open\n", kind_name(op->kind), gate_pid);
+            }
+            return;
+        }
+        fprintf(stderr, "engineplaylists: %s pid %ld skipped: its playlist view is open\n", kind_name(op->kind), gate_pid);
         g_a.complete = 0;
         next_op();
         return;
     }
+    g_a.waited = 0;
     if(do_unit(op)){ g_a.changed = 1; g_a.tries = 0; return; }
     if(++g_a.tries >= EPL_TRIES){
         char why[96];
         snprintf(why, sizeof why, "%s pid %ld failed after %d attempts", kind_name(op->kind), gate_pid, g_a.tries);
         abandon(why);
+        /* A lock collision should not stall the import until the next wake: ask for another pass. Only for this stop
+         * (beaming, a scan or a media change end it elsewhere, and a new request there would loop), and at most 3 times
+         * in a row so a failure that repeats cannot loop forever. */
+        if(++g_failed_stops <= EPL_RETRY_STOPS) ratings_request_sync();
+        else fprintf(stderr, "engineplaylists: not retrying again until an apply completes\n");
     }
 }
 
@@ -161,7 +182,7 @@ void epl_ui_poll(void){
     if(have){ g_a.plan = g_wait; memset(&g_wait, 0, sizeof g_wait); g_has_wait = 0; }
     pthread_mutex_unlock(&g_mu);
     if(!have) return;
-    g_a.op = 0; g_a.phase = PH_START; g_a.off = 0; g_a.pid = 0; g_a.tries = 0; g_a.complete = 1; g_a.changed = 0;
+    g_a.op = 0; g_a.phase = PH_START; g_a.off = 0; g_a.pid = 0; g_a.tries = 0; g_a.waited = 0; g_a.complete = 1; g_a.changed = 0;
     g_timer = lv_timer_create(tick, EPL_TICK_MS, NULL);
     if(!g_timer) abandon("no timer");
 }

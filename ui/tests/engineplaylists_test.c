@@ -56,6 +56,19 @@ static void c_chain_broken_fallback(void){
     CASE_DONE();
 }
 
+static void c_chain_large(void){
+    /* ids descending along the chain: 5000 -> 4999 -> ... -> 1 means item i points to i-1; the head is 5000 and the tail 1 (next 0) */
+    enum { N = 5000 };
+    static epl_link a[N]; static int64_t out[N];
+    for(int i = 0; i < N; i++){ a[i].id = N - i; a[i].next = (N - i) - 1; }
+    CHECK(epl_chain_order(a, N, out) == 1, "valid chain");
+    for(int i = 0; i < N; i++) CHECK(out[i] == N - i, "order");
+    a[N / 2].next = a[N / 2 + 1].next;   /* two items share a next */
+    CHECK(epl_chain_order(a, N, out) == 0, "broken");
+    for(int i = 0; i < N; i++) CHECK(out[i] == i + 1, "ascending after break");
+    CASE_DONE();
+}
+
 static void c_utf8_cut(void){
     char s[16];
     strcpy(s, "ab\xC5\x82");
@@ -659,10 +672,71 @@ static void c_prepare_disc_name_clash(void){
     CASE_DONE();
 }
 
+static void c_prepare_id0_row_ignored(void){
+    world("id0", 3, 0, 3, 1);
+    engine_sql("INSERT INTO Playlist(id,title,parentListId,isPersisted,nextListId) VALUES(0,'Z',0,1,1),(1,'A',0,1,0);"
+               "INSERT INTO PlaylistEntity(id,listId,trackId,databaseUuid,nextEntityId) VALUES(10,1,1,'U1',0);");
+    epl_plan p; memset(&p, 0, sizeof p);
+    CHECK(epl_prepare(&g_cfg, &p) == ED_OK, "ok");
+    CHECK(p.nops == 1 && op_is(&p, 0, EPL_CREATE, "A", "a") && p.ops[0].list_id == 1, "exactly one CREATE, for list 1");
+    epl_plan_free(&p);
+    CASE_DONE();
+}
+
+static void c_prepare_chain_before_filter(void){
+    world("chain_filter", 3, 0, 3, 1);
+    engine_sql("INSERT INTO Playlist(id,title,parentListId,isPersisted,nextListId) VALUES(1,'L',0,1,0);"
+               "INSERT INTO PlaylistEntity(id,listId,trackId,databaseUuid,nextEntityId) VALUES"
+               "(10,1,2,'U1',11),(11,1,3,'other',12),(12,1,1,'U1',0);");
+    epl_plan p; memset(&p, 0, sizeof p);
+    CHECK(epl_prepare(&g_cfg, &p) == ED_OK && p.nops == 1, "one op");
+    CHECK(op_is(&p, 0, EPL_CREATE, "L", "ba"), "chain b -> foreign -> a keeps b, a (the whole chain is ordered first)");
+    epl_plan_free(&p);
+    CASE_DONE();
+}
+
+static void c_prepare_sibling_order_by_next(void){
+    world("sibling_order", 3, 0, 3, 1);
+    engine_sql("INSERT INTO Playlist(id,title,parentListId,isPersisted,nextListId) VALUES(2,'B',0,1,1),(1,'A',0,1,0);"
+               "INSERT INTO PlaylistEntity(id,listId,trackId,databaseUuid,nextEntityId) VALUES(10,1,1,'U1',0),(11,2,2,'U1',0);");
+    epl_plan p; memset(&p, 0, sizeof p);
+    CHECK(epl_prepare(&g_cfg, &p) == ED_OK && p.nops == 2, "two ops");
+    CHECK(op_is(&p, 0, EPL_CREATE, "B", "b") && op_is(&p, 1, EPL_CREATE, "A", "a"), "B (id 2, next 1) comes before A");
+    epl_plan_free(&p);
+    CASE_DONE();
+}
+
+static void c_prepare_no_stamp_with_ops(void){
+    world("no_stamp", 3, 0, 3, 1);
+    engine_sql("INSERT INTO Playlist(id,title,parentListId,isPersisted,nextListId) VALUES(1,'L',0,1,0);"
+               "INSERT INTO PlaylistEntity(id,listId,trackId,databaseUuid,nextEntityId) VALUES(10,1,1,'U1',0);");
+    epl_plan p; memset(&p, 0, sizeof p);
+    CHECK(epl_prepare(&g_cfg, &p) == ED_OK && p.nops == 1, "one op");
+    sqlite3 *d; CHECK(sqlite3_open(g_disc, &d) == SQLITE_OK, "open disc");
+    char st[EPL_STAMP_MAX];
+    CHECK(epl_stamp_get(d, st, sizeof st) == 0, "no stamp stored while the plan has ops");
+    sqlite3_close(d);
+    epl_plan_free(&p);
+    CASE_DONE();
+}
+
+static void c_prepare_dedups_paths(void){
+    world("dedup", 3, 0, 3, 1);
+    engine_sql("INSERT INTO Playlist(id,title,parentListId,isPersisted,nextListId) VALUES(1,'L',0,1,0);"
+               "INSERT INTO PlaylistEntity(id,listId,trackId,databaseUuid,nextEntityId) VALUES"
+               "(10,1,1,'U1',11),(11,1,2,'U1',12),(12,1,1,'U1',13),(13,1,3,'U1',14),(14,1,2,'U1',0);");
+    epl_plan p; memset(&p, 0, sizeof p);
+    CHECK(epl_prepare(&g_cfg, &p) == ED_OK && p.nops == 1, "one op");
+    CHECK(op_is(&p, 0, EPL_CREATE, "L", "abc"), "each path once, first occurrence kept");
+    epl_plan_free(&p);
+    CASE_DONE();
+}
+
 int main(void){
     struct { const char *name; void (*fn)(void); } cases[] = {
         {"chain_in_order",           c_chain_in_order},
         {"chain_broken_fallback",    c_chain_broken_fallback},
+        {"chain_large",              c_chain_large},
         {"utf8_cut",                 c_utf8_cut},
         {"join_path",                c_join_path},
         {"names_dup_by_engine_id",   c_names_dup_by_engine_id},
@@ -695,6 +769,11 @@ int main(void){
         {"prepare_engine_untouched", c_prepare_engine_untouched},
         {"prepare_zero_ops_writes_stamp", c_prepare_zero_ops_writes_stamp},
         {"prepare_disc_name_clash", c_prepare_disc_name_clash},
+        {"prepare_id0_row_ignored", c_prepare_id0_row_ignored},
+        {"prepare_chain_before_filter", c_prepare_chain_before_filter},
+        {"prepare_sibling_order_by_next", c_prepare_sibling_order_by_next},
+        {"prepare_no_stamp_with_ops", c_prepare_no_stamp_with_ops},
+        {"prepare_dedups_paths", c_prepare_dedups_paths},
     };
     int pass = 0, total = sizeof cases / sizeof cases[0];
     for(int i = 0; i < total; i++){
