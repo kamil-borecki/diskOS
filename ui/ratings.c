@@ -17,6 +17,8 @@
 #include "screens.h"    /* ui_toast */
 #include "i18n.h"
 #include "ui_wake.h"
+#include "engineplaylists.h"
+#include "eplapply.h"
 
 #define RATINGS_DISC_DB   "/usr/data/fiio/db/song.db"
 #define RATINGS_DEBOUNCE_MS 2000
@@ -87,6 +89,18 @@ static void run_pass(void){
     };
     ed_stats st = {0};
     ed_result r = ed_sync(&cfg, &st);
+    /* Playlists share the pass's leases. Planning only reads Engine and song.db (epl_prepare); the UI thread
+     * applies the plan. Never while an earlier plan is still waiting or being applied. */
+    if(r != ED_NO_LIBRARY && r != ED_UNSUPPORTED && r != ED_BUSY && r != ED_ABORTED && !epl_ui_busy()){
+        epl_plan plan;
+        ed_result pr = epl_prepare(&cfg, &plan);
+        if(pr == ED_OK && plan.nops > 0){
+            plan.media_gen = sd_io_media_generation();
+            if(epl_ui_offer(&plan)) ui_notify(UI_WAKE_RATINGS);   /* outside any lock */
+        }
+        epl_plan_free(&plan);
+        fprintf(stderr, "ratings: playlists %s\n", result_name(pr));
+    }
     sd_write_end();
     sd_io_end();
     fprintf(stderr, "ratings: pass %s (pulled %d, written %d, engine won %d, unmatched %d)\n",
@@ -159,6 +173,7 @@ void ratings_poll_ui(void){
     int changed = g_rating_changed;
     g_rating_changed = 0;
     pthread_mutex_unlock(&g_mu);
+    epl_ui_poll();
     if(changed) npmenu_rating_changed();
     if(kind == TOAST_UNSUPPORTED) ui_toast(tr(MSG_UNSUPPORTED));
     else if(kind == TOAST_NO_SPACE) ui_toast(tr(MSG_NO_SPACE));

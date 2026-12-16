@@ -133,6 +133,7 @@ void plpick_set_group(const char *col, const char *val);   /* instead: add every
 /* playlist detail (playlistview.c) */
 void plview_create(lv_obj_t *root);
 void plview_open(long pid, const char *name);
+long plview_current_pid(void);   /* the playlist whose view is showing, else 0 */
 void plview_refresh(void);   /* rebuild the song list from the DB (called on every entry) */
 /* wifi settings (wifi.c) */
 void wifi_create(lv_obj_t *root);

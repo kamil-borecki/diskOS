@@ -18,6 +18,7 @@
  * the files are never touched. */
 
 static long g_pid;
+static int g_is_engine;   /* g_pid is an imported Engine playlist (read-only); an error counts as Engine (set in plv_reload_read) */
 static char g_name[160];
 static lv_obj_t *g_title_lbl, *g_song_list;
 static lv_obj_t *g_play_btn, *g_shuffle_btn;   /* LV_STATE_DISABLED when the playlist is empty */
@@ -56,6 +57,7 @@ int playlistview_row_pos(lv_obj_t *row, int *rows, int *two_line){
 }
 static void plv_remove_cb(lv_event_t *e){
     if(lv_event_get_code(e)!=LV_EVENT_LONG_PRESSED) return;
+    if(g_is_engine){ ui_toast(tr("Engine playlists are read-only")); return; }
     int i=row_slot_index(lv_event_get_user_data(e));
     if(i<0) return;
     if(mdb_playlist_remove_occurrence(g_pid,g_songs[i].occurrence)){
@@ -102,6 +104,7 @@ static void plv_bind(row_slot_t *s, int fresh){
 }
 static int plv_reload_read(void){
     if(!g_song_list) return 0;
+    g_is_engine = mdb_playlist_is_engine(g_pid) != 0;
     mdb_playlist_display_t *songs=NULL;
     int n=mdb_playlist_display(g_pid,&songs);
     if(n<0){ ui_toast("Library busy - reopen to refresh"); return 0; }
@@ -126,21 +129,22 @@ static int plv_reload_read(void){
     if(scripts) g_row_height=LV_MAX(g_row_height,5+indic_font_height_scripts(TF(USER_16),scripts)+
         1+indic_font_height_scripts(TF(USER_14),scripts)+5);
     if(!row_pool_start(&g_rows,g_song_list,n,g_row_height,6,0,11,0,0,g_two_line,plv_bind)) ui_toast("Out of memory");
-    { static int hinted=0; if(!hinted) hinted=ui_toast_hint("Hold a song to remove it"); }
+    { static int hinted=0; if(!hinted && !g_is_engine) hinted=ui_toast_hint("Hold a song to remove it"); }
     return 1;
 }
 static void plv_reload(void){
     static long shown_pid;
     static char shown_name[sizeof g_name]="Playlist";
+    static int shown_engine;   /* g_is_engine of shown_pid: the old list stays on screen when a reload fails */
     if(!mdb_ui_read_begin()){
-        g_pid=shown_pid; snprintf(g_name,sizeof g_name,"%s",shown_name);
+        g_pid=shown_pid; g_is_engine=shown_engine; snprintf(g_name,sizeof g_name,"%s",shown_name);
         ui_toast("Library busy - reopen to refresh"); return;
     }
     if(!plv_reload_read()){
-        g_pid=shown_pid; snprintf(g_name,sizeof g_name,"%s",shown_name);
+        g_pid=shown_pid; g_is_engine=shown_engine; snprintf(g_name,sizeof g_name,"%s",shown_name);
         mdb_ui_read_end(); return;
     }
-    shown_pid=g_pid; snprintf(shown_name,sizeof shown_name,"%s",g_name);
+    shown_pid=g_pid; shown_engine=g_is_engine; snprintf(shown_name,sizeof shown_name,"%s",g_name);
     mdb_ui_read_end();
 }
 /* Public: rebuild the list from the DB. Called by the screen manager on EVERY entry
@@ -290,16 +294,22 @@ static void open_menu_cb(lv_event_t *e){
     ui_on(g_menu, menu_dismiss_cb, LV_EVENT_CLICKED, NULL, "playlistview.menu_dismiss", UI_CORE);
     lv_obj_t *c = lv_obj_create(g_menu);
     lv_obj_remove_style_all(c);
-    lv_obj_set_size(c, 240, 176);
+    lv_obj_set_size(c, 240, g_is_engine ? 12 + 40 + 12 : 176);
     lv_obj_center(c);
     lv_obj_set_style_radius(c, 16, 0);
     lv_obj_set_style_bg_color(c, TC(SURFACE), 0);
     lv_obj_set_style_bg_opa(c, LV_OPA_COVER, 0);
     lv_obj_clear_flag(c, LV_OBJ_FLAG_SCROLLABLE);
+    if(g_is_engine){   /* read-only: the next Engine change would overwrite an edit */
+        card_btn(c, 12, 216, "Export to SD", TC(SURFACE_RAISED), TC(STATUS_INFO), export_cb);
+        return;
+    }
     card_btn(c, 12,  216, "Edit Name",       TC(SURFACE_RAISED), TC(TEXT_PRIMARY), rename_cb);
     card_btn(c, 64,  216, "Export to SD",    TC(SURFACE_RAISED), TC(STATUS_INFO), export_cb);
     card_btn(c, 116, 216, "Delete Playlist", TC(SURFACE_RAISED), TC(STATUS_DANGER), del_menu_cb);
 }
+
+long plview_current_pid(void){ return screen_current()==SCR_PLVIEW ? g_pid : 0; }
 
 static void back_cb(lv_event_t *e){ if(lv_event_get_code(e)==LV_EVENT_CLICKED) screen_back(); }
 
