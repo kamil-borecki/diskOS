@@ -39,7 +39,8 @@ Entries follow the Keep a Changelog format, with Added, Changed, and Fixed categ
   the list's next Engine change, and an interrupted update can leave an imported list partly filled until the next one.
   See [A tour of diskOS](docs/TOUR.md#engine-dj-playlists).
 - Now Playing has an Add to Playlist button directly above the rating star; it opens the same destination
-  picker used elsewhere and can create a new Engine-mirrored diskOS playlist.
+  picker used elsewhere and can create a new Engine-mirrored diskOS playlist. The picker has playlist-name
+  search and an All/Engine filter; read-only playlists imported from Engine remain unavailable as destinations.
 
 ### Changed
 

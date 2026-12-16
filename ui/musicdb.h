@@ -229,6 +229,7 @@ int  mdb_playlist_num(void);   /* count of playlists (to size a dynamic buffer, 
 int  mdb_playlists(char names[][MDB_STR], long *ids, int cap);
 int  mdb_playlists_counted(char names[][MDB_STR], long *ids, int *counts, int cap);   /* + each track count (counts may be NULL) */
 int  mdb_playlists_meta(char names[][MDB_STR], long *ids, int *counts, unsigned char *engine, int cap); /* + Engine OS origin */
+int  mdb_playlists_editable_meta(char names[][MDB_STR], long *ids, unsigned char *engine, int cap); /* picker: excludes read-only imports */
 /* custom playlists: create returns id (>0) or 0; add copies a SONG row by path */
 long mdb_playlist_create(const char *name);
 long mdb_playlist_create_owned(const char *name); /* user-created: mirrored to Engine OS */

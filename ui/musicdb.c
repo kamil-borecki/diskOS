@@ -3845,6 +3845,28 @@ int mdb_playlists_counted(char names[][MDB_STR], long *ids, int *counts, int cap
 int mdb_playlists_meta(char names[][MDB_STR], long *ids, int *counts, unsigned char *engine, int cap){
     return playlists_list(names, ids, counts, engine, cap, 0);
 }
+int mdb_playlists_editable_meta(char names[][MDB_STR], long *ids, unsigned char *engine, int cap){
+    sqlite3 *d = db(); if(!d || !names || !ids || !engine || cap<=0) return 0;
+    sqlite3_stmt *st = NULL;
+    const char *q =
+        "SELECT p.NAME,p.ID,(EXISTS(SELECT 1 FROM DISKOS_ENGINE_PLAYLISTS e WHERE e.PID=p.ID) "
+        "OR EXISTS(SELECT 1 FROM DISKOS_ENGINE_PLAYLIST_OWNED o WHERE o.PID=p.ID)) "
+        "FROM PLAYLIST_INFO p WHERE p.NAME<>?1 "
+        "AND NOT EXISTS(SELECT 1 FROM DISKOS_ENGINE_PLAYLISTS e WHERE e.PID=p.ID "
+        "AND NOT EXISTS(SELECT 1 FROM DISKOS_ENGINE_PLAYLIST_OWNED o WHERE o.PID=p.ID)) "
+        "ORDER BY p.ADD_TIME,p.ID;";
+    if(sqlite3_prepare_v2(d, q, -1, &st, NULL) != SQLITE_OK) return 0;
+    sqlite3_bind_text(st, 1, BOOK_SCOPE_NAME, -1, SQLITE_STATIC);
+    int n=0;
+    while(n<cap && sqlite3_step(st)==SQLITE_ROW){
+        snprintf(names[n], MDB_STR, "%s", colt(st,0)); trim(names[n]);
+        ids[n]=(long)sqlite3_column_int64(st,1);
+        engine[n]=(unsigned char)(sqlite3_column_int(st,2)!=0);
+        n++;
+    }
+    sqlite3_finalize(st);
+    return n;
+}
 int mdb_playlists(char names[][MDB_STR], long *ids, int cap){
     return playlists_list(names, ids, NULL, NULL, cap, 1);
 }

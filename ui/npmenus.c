@@ -289,7 +289,9 @@ static int  g_pick_sub, g_pick_track;
 static int  g_pick_unsure;   /* a CUE/ISO file whose playing track could not be identified: adding is refused */
 static char g_pick_col[8], g_pick_val[MDB_STR];
 static int *g_pick_ids, g_pick_nids;   /* or exactly these SONG.IDs (set by plpick_set_ids) */
-static lv_obj_t *g_pick_list;
+static lv_obj_t *g_pick_list, *g_pick_search_lbl, *g_pick_filter_lbl;
+static char g_pick_search[MDB_STR];
+static int g_pick_engine_only;
 void plpick_set_song(const char *path, int pos_id, const char *title){
     snprintf(g_pick_path, sizeof g_pick_path, "%s", path?path:"");
     g_pick_col[0] = g_pick_val[0] = 0; free(g_pick_ids); g_pick_ids = NULL; g_pick_nids = 0;
@@ -427,6 +429,26 @@ static void pick_newname_done(const char *name){
 static void pick_new_cb(lv_event_t *e){
     if(lv_event_get_code(e)==LV_EVENT_CLICKED) kbinput_open_validated("Playlist name", "", pick_newname_done, pick_new_save);
 }
+static void pick_tools_update(void){
+    if(g_pick_search_lbl)
+        lv_label_set_text(g_pick_search_lbl, g_pick_search[0] ? g_pick_search : tr("Search playlists"));
+    if(g_pick_filter_lbl) lv_label_set_text(g_pick_filter_lbl, g_pick_engine_only ? "Engine" : "All");
+}
+static void pick_search_done(const char *text){
+    if(text) snprintf(g_pick_search, sizeof g_pick_search, "%s", text);
+    pick_tools_update();
+    plpick_reload();
+}
+static void pick_search_cb(lv_event_t *e){
+    if(lv_event_get_code(e)==LV_EVENT_CLICKED)
+        kbinput_open_validated("Search playlists", g_pick_search, pick_search_done, NULL);
+}
+static void pick_filter_cb(lv_event_t *e){
+    if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
+    g_pick_engine_only=!g_pick_engine_only;
+    pick_tools_update();
+    plpick_reload();
+}
 static void plpick_reload_read(void){
     if(!g_pick_list) return;
     lv_obj_clean(g_pick_list);
@@ -437,10 +459,14 @@ static void plpick_reload_read(void){
     int okn = num>0 && (size_t)num <= ((size_t)-1) / MDB_STR;   /* 32-bit multiply overflow guard */
     char (*names)[MDB_STR] = okn ? malloc((size_t)num*MDB_STR)     : NULL;
     long  *ids            = okn ? malloc((size_t)num*sizeof(long)) : NULL;
-    int n = (names && ids) ? mdb_playlists(names, ids, num) : 0;
-    for(int i=0;i<n;i++)
+    unsigned char *engine = okn ? malloc((size_t)num) : NULL;
+    int n = (names && ids && engine) ? mdb_playlists_editable_meta(names, ids, engine, num) : 0;
+    for(int i=0;i<n;i++){
+        if(g_pick_engine_only && !engine[i]) continue;
+        if(g_pick_search[0] && !strcasestr(names[i], g_pick_search)) continue;
         menu_row(g_pick_list, names[i], pick_add_cb, (void*)(intptr_t)ids[i]);
-    free(names); free(ids);
+    }
+    free(names); free(ids); free(engine);
 }
 static void plpick_reload(void){
     if(!mdb_ui_read_begin()){ ui_toast("Library busy - reopen to refresh"); return; }
@@ -449,7 +475,28 @@ static void plpick_reload(void){
 }
 void plpick_create(lv_obj_t *root){
     panel_header(root, "Add to Playlist");
+    lv_obj_t *tools=lv_obj_create(root);
+    lv_obj_remove_style_all(tools); lv_obj_set_pos(tools,46,76); lv_obj_set_size(tools,280,40);
+    lv_obj_clear_flag(tools,LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *search=lv_button_create(tools);
+    lv_obj_remove_style_all(search); lv_obj_set_pos(search,0,0); lv_obj_set_size(search,192,40);
+    lv_obj_set_style_radius(search,12,0); lv_obj_set_style_bg_color(search,TC(SURFACE),0);
+    lv_obj_set_style_bg_opa(search,LV_OPA_COVER,0);
+    ui_on(search,pick_search_cb,LV_EVENT_CLICKED,NULL,"npmenus.playlist_search",UI_CORE);
+    g_pick_search_lbl=indic_label_create(search); lv_obj_set_width(g_pick_search_lbl,164);
+    lv_label_set_long_mode(g_pick_search_lbl,LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_font(g_pick_search_lbl,TF(USER_14),0);
+    lv_obj_set_style_text_color(g_pick_search_lbl,TC(TEXT_SECONDARY),0); lv_obj_center(g_pick_search_lbl);
+    lv_obj_t *filter=lv_button_create(tools);
+    lv_obj_remove_style_all(filter); lv_obj_set_pos(filter,198,0); lv_obj_set_size(filter,82,40);
+    lv_obj_set_style_radius(filter,12,0); lv_obj_set_style_bg_color(filter,TC(SURFACE_RAISED),0);
+    lv_obj_set_style_bg_opa(filter,LV_OPA_COVER,0);
+    ui_on(filter,pick_filter_cb,LV_EVENT_CLICKED,NULL,"npmenus.playlist_engine_filter",UI_CORE);
+    g_pick_filter_lbl=indic_label_create(filter); lv_obj_set_style_text_font(g_pick_filter_lbl,TF(UI_14),0);
+    lv_obj_set_style_text_color(g_pick_filter_lbl,TC(TEXT_PRIMARY),0); lv_obj_center(g_pick_filter_lbl);
     g_pick_list = panel_list(root);
+    lv_obj_set_y(g_pick_list,122); lv_obj_set_height(g_pick_list,204);
+    pick_tools_update();
     plpick_reload();
 }
 
