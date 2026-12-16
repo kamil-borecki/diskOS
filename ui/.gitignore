@@ -26,6 +26,7 @@ mq_ui.manifest
 tests/config_test
 tests/playstate_test
 tests/enginedb_test
+tests/engineplaylists_test
 
 # UI and FreeType build products
 mq_ui

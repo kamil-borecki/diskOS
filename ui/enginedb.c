@@ -462,7 +462,7 @@ static ed_result engine_precheck(const char *dbp, const char *walp){
 
 /* sql is a PRAGMA table_info. 1 when every name in cols is a column, 0 when one is missing (*missing names
  * it), -1 on an SQLite error (*rc holds it). */
-static int has_cols(sqlite3 *db, const char *sql, const char *const *cols, int n, const char **missing, int *rc){
+int ed_has_cols(sqlite3 *db, const char *sql, const char *const *cols, int n, const char **missing, int *rc){
     sqlite3_stmt *st;
     unsigned seen = 0;
     *rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
@@ -483,7 +483,7 @@ static ed_result engine_gate(sqlite3 *eng, char *uuid, size_t cap){
     static const char *const icols[] = { "uuid", "schemaVersionMajor", "schemaVersionMinor", "schemaVersionPatch" };
     static const char *const tcols[] = { "id", "path", "filename", "fileBytes", "rating" };
     const char *miss = NULL;
-    int rc, h = has_cols(eng, "PRAGMA table_info(Information);", icols, 4, &miss, &rc);
+    int rc, h = ed_has_cols(eng, "PRAGMA table_info(Information);", icols, 4, &miss, &rc);
     if(h < 0) return sq_fail(eng, rc, "read Engine Information");
     if(!h){ fprintf(stderr, "enginedb: sync refused: Engine Information has no %s column\n", miss); return ED_UNSUPPORTED; }
     sqlite3_stmt *st;
@@ -506,7 +506,7 @@ static ed_result engine_gate(sqlite3 *eng, char *uuid, size_t cap){
         return ED_UNSUPPORTED;
     }
     if(!uuid_ok){ fprintf(stderr, "enginedb: sync refused: Engine library uuid missing or unusable\n"); return ED_UNSUPPORTED; }
-    h = has_cols(eng, "PRAGMA table_info(Track);", tcols, 5, &miss, &rc);
+    h = ed_has_cols(eng, "PRAGMA table_info(Track);", tcols, 5, &miss, &rc);
     if(h < 0) return sq_fail(eng, rc, "read Engine Track columns");
     if(!h){ fprintf(stderr, "enginedb: sync refused: Engine Track has no %s column\n", miss); return ED_UNSUPPORTED; }
     return ED_OK;
@@ -531,7 +531,7 @@ static ed_result load_engine(ed_pass *p, const char *root){
     const char *expr[4], *missing = NULL;
     int rc;
     for(int i = 0; i < 4; i++){
-        int h = has_cols(p->eng, "PRAGMA table_info(Track);", cols + i, 1, &missing, &rc);
+        int h = ed_has_cols(p->eng, "PRAGMA table_info(Track);", cols + i, 1, &missing, &rc);
         if(h < 0) return sq_fail(p->eng, rc, "read Engine analysis columns");
         expr[i] = h ? cols[i] : "NULL";
     }
@@ -1014,4 +1014,122 @@ ed_result ed_sync(const ed_config *cfg, ed_stats *stats){
     fprintf(stderr, "enginedb: sync %s: pulled %d, written %d, engine won %d, unmatched %d\n",
             res_name(r), stats->pulled, stats->written, stats->engine_won, stats->unmatched);
     return r;
+}
+
+/* ---- read-only library snapshot (Engine DJ playlists) ---- */
+typedef struct { int64_t id; int idx; } ed_idmap;
+
+struct ed_lib {
+    ed_pass p;
+    char uuid[ED_UUID_MAX];
+    ed_idmap *map; size_t nmap;
+};
+
+static int cmp_idmap(const void *a, const void *b){
+    int64_t x = ((const ed_idmap *)a)->id, y = ((const ed_idmap *)b)->id;
+    return x < y ? -1 : x > y;
+}
+
+void ed_lib_close(ed_lib *l){
+    if(!l) return;
+    ed_pass *p = &l->p;
+    close_db(p->eng);
+    close_db(p->disc);
+    for(size_t i = 0; i < p->ne; i++){ free(p->er[i].path); free(p->er[i].name); }
+    for(size_t i = 0; i < p->nd; i++) free(p->dr[i].path);
+    for(size_t i = 0; i < p->nr; i++) free(p->rr[i].path);
+    free(p->er); free(p->dr); free(p->byname); free(p->rr);
+    free(l->map);
+    free(l);
+}
+
+static ed_result lib_pass(const ed_config *cfg, ed_lib *l){
+    ed_pass *p = &l->p;
+    if(!cfg || !cfg->card_root || !cfg->disc_db){ fprintf(stderr, "enginedb: library refused: incomplete config\n"); return ED_ERROR; }
+    char dbp[ED_PATH_MAX], walp[ED_PATH_MAX], edir[ED_PATH_MAX];
+    if(snprintf(dbp, sizeof dbp, "%s/" ED_DB_DIR "/m.db", cfg->card_root) >= (int)sizeof dbp ||
+       snprintf(walp, sizeof walp, "%s-wal", dbp) >= (int)sizeof walp ||
+       snprintf(edir, sizeof edir, "%s/Engine Library/", cfg->card_root) >= (int)sizeof edir){
+        fprintf(stderr, "enginedb: library refused: path too long\n");
+        return ED_ERROR;
+    }
+    ed_result r = open_disc(cfg->disc_db, &p->disc);
+    if(r != ED_OK) return r;
+    struct stat st;
+    if(stat(dbp, &st) != 0){
+        if(errno == ENOENT || errno == ENOTDIR){ fprintf(stderr, "enginedb: library: no Engine library at %s\n", dbp); return ED_NO_LIBRARY; }
+        fprintf(stderr, "enginedb: library: stat %s: %s\n", dbp, strerror(errno));
+        return ED_ERROR;
+    }
+    if((r = engine_precheck(dbp, walp)) != ED_OK) return r;
+    int rc = sqlite3_open_v2(dbp, &p->eng, SQLITE_OPEN_READONLY, NULL);
+    if(rc != SQLITE_OK) return sq_fail(p->eng, rc, "open Engine library read-only");
+    sqlite3_busy_timeout(p->eng, ED_BUSY_MS);
+    /* A hot journal cannot be rolled back through a read-only connection: the first read fails. */
+    if((rc = sqlite3_exec(p->eng, "BEGIN;", 0, 0, 0)) != SQLITE_OK) return sq_fail(p->eng, rc, "begin Engine read");
+    if((r = engine_gate(p->eng, l->uuid, sizeof l->uuid)) != ED_OK) return r;
+    if(stat(walp, &st) == 0){
+        fprintf(stderr, "enginedb: library refused: %s appeared after opening\n", walp);
+        return ED_UNSUPPORTED;
+    }
+    if((r = load_engine(p, cfg->card_root)) != ED_OK) return r;
+    if((r = load_disc(p, edir)) != ED_OK) return r;
+    match_rows(p);
+    size_t n = 0;
+    for(size_t i = 0; i < p->ne; i++) if(p->er[i].disc >= 0) n++;
+    if(n){
+        if(!(l->map = malloc(n * sizeof *l->map))) return oom();
+        for(size_t i = 0; i < p->ne; i++)
+            if(p->er[i].disc >= 0){ l->map[l->nmap].id = p->er[i].id; l->map[l->nmap].idx = p->er[i].disc; l->nmap++; }
+        qsort(l->map, l->nmap, sizeof *l->map, cmp_idmap);
+    }
+    return ED_OK;
+}
+
+ed_result ed_lib_open(const ed_config *cfg, ed_lib **out){
+    if(!out) return ED_ERROR;
+    *out = NULL;
+    ed_lib *l = calloc(1, sizeof *l);
+    if(!l) return oom();
+    ed_result r = lib_pass(cfg, l);
+    if(r != ED_OK){ ed_lib_close(l); return r; }
+    *out = l;
+    return ED_OK;
+}
+
+sqlite3 *ed_lib_engine(const ed_lib *l){ return l ? l->p.eng : NULL; }
+sqlite3 *ed_lib_disc(const ed_lib *l){ return l ? l->p.disc : NULL; }
+const char *ed_lib_uuid(const ed_lib *l){ return l ? l->uuid : NULL; }
+
+const char *ed_lib_disc_path(const ed_lib *l, int64_t track_id){
+    if(!l || !l->nmap) return NULL;
+    ed_idmap key = { track_id, 0 };
+    const ed_idmap *m = bsearch(&key, l->map, l->nmap, sizeof *l->map, cmp_idmap);
+    return m ? l->p.dr[m->idx].path : NULL;
+}
+
+ed_result ed_stamp_now(const ed_config *cfg, sqlite3 *disc, char *out, size_t cap){
+    if(!cfg || !cfg->card_root || !disc || !out || cap == 0) return ED_ERROR;
+    char dbp[ED_PATH_MAX];
+    if(snprintf(dbp, sizeof dbp, "%s/" ED_DB_DIR "/m.db", cfg->card_root) >= (int)sizeof dbp){
+        fprintf(stderr, "enginedb: stamp refused: path too long\n");
+        return ED_ERROR;
+    }
+    struct stat st;
+    if(stat(dbp, &st) != 0){
+        if(errno == ENOENT || errno == ENOTDIR) return ED_NO_LIBRARY;
+        fprintf(stderr, "enginedb: stamp: stat %s: %s\n", dbp, strerror(errno));
+        return ED_ERROR;
+    }
+    char mt[48], sz[32];
+    fmt_stat(&st, mt, sizeof mt, sz, sizeof sz);
+    sqlite3_stmt *s;
+    int rc = sqlite3_prepare_v2(disc, "SELECT COUNT(*), IFNULL(MAX(ID),0) FROM SONG;", -1, &s, NULL);
+    if(rc != SQLITE_OK) return sq_fail(disc, rc, "read SONG fingerprint");
+    rc = sqlite3_step(s);
+    if(rc != SQLITE_ROW){ ed_result r = sq_fail(disc, rc, "read SONG fingerprint"); sqlite3_finalize(s); return r; }
+    long long cnt = sqlite3_column_int64(s, 0), mx = sqlite3_column_int64(s, 1);
+    sqlite3_finalize(s);
+    if(snprintf(out, cap, "%s|%s|%lld:%lld", mt, sz, cnt, mx) >= (int)cap){ out[0] = 0; return ED_ERROR; }
+    return ED_OK;
 }

@@ -104,6 +104,28 @@ typedef struct {
  * line per refusal or failure. stats may be NULL. */
 ed_result ed_sync(const ed_config *cfg, ed_stats *stats);
 
+/* sql is a PRAGMA table_info. 1 when every name in cols is a column, 0 when one is missing (*missing names
+ * it), -1 on an SQLite error (*rc holds it). */
+int ed_has_cols(sqlite3 *db, const char *sql, const char *const *cols, int n, const char **missing, int *rc);
+
+/* Read-only snapshot of the Engine library next to the Disc's song list, for Engine playlists. Same
+ * refusals as ed_sync (m.db-wal, journal mode, schema gate), then Track is matched to Disc paths exactly
+ * as the ratings pass matches it. m.db is opened SQLITE_OPEN_READONLY; nothing is ever written to it, and
+ * a hot journal fails the open (ED_ERROR). On ED_OK a read transaction on m.db stays open until
+ * ed_lib_close, so Engine reads through ed_lib_engine see one snapshot. cfg->now is not used. */
+typedef struct ed_lib ed_lib;
+ed_result ed_lib_open(const ed_config *cfg, ed_lib **out);   /* *out is NULL unless ED_OK */
+sqlite3 *ed_lib_engine(const ed_lib *l);
+sqlite3 *ed_lib_disc(const ed_lib *l);
+const char *ed_lib_uuid(const ed_lib *l);
+/* The Disc path the Engine track id matched, or NULL (unmatched, ambiguous, or unknown id). */
+const char *ed_lib_disc_path(const ed_lib *l, int64_t track_id);
+void ed_lib_close(ed_lib *l);                                 /* NULL is fine; ends the read transaction */
+
+/* "<mtime>|<size>|<COUNT(*)>:<MAX(ID)>": m.db's mtime and size (fmt_stat format) and the SONG fingerprint
+ * ed_sync keeps. ED_NO_LIBRARY when m.db is absent. cap is at least 128. */
+ed_result ed_stamp_now(const ed_config *cfg, sqlite3 *disc, char *out, size_t cap);
+
 #ifdef ED_TEST
 /* Host-test seams, built only with -DED_TEST. */
 extern int64_t ed_test_free_bytes;       /* -1 = use statvfs */

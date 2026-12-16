@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 diskOS contributors */
-/* Off-device host test for engineplaylists.c (pure logic: chain order, names, member hash).
+/* Off-device host test for engineplaylists.c (pure logic: chain order, names, member hash, plan decision; epl_prepare on fixture libraries).
  * Each case runs in a fork()ed child, same harness style as enginedb_test.c. */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -8,7 +8,9 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
 #include "engineplaylists.h"
+#include "sqlite3.h"
 
 #define CHECK(cond, msg) do{ if(!(cond)){ fprintf(stderr, "    assert failed: %s (%s:%d)\n", msg, __FILE__, __LINE__); _exit(1); } }while(0)
 
@@ -397,6 +399,266 @@ static void c_gate_cases(void){
     CASE_DONE();
 }
 
+/* ---- epl_prepare (worker side) ---- */
+#define CARD_BASE "/tmp/diskos_epltest"
+static char g_card[256], g_disc[300];
+static ed_config g_cfg;
+
+static void exec_ok(sqlite3 *d, const char *sql){
+    char *err = NULL;
+    if(sqlite3_exec(d, sql, 0, 0, &err) != SQLITE_OK){
+        fprintf(stderr, "    sql failed: %s: %s\n", sql, err ? err : "?");
+        sqlite3_free(err); CHECK(0, "exec");
+    }
+}
+static void engine_path(char *out, size_t cap, const char *tail){ snprintf(out, cap, "%s/Engine Library/Database2/%s", g_card, tail); }
+static void sql_on(const char *path, const char *sql){
+    sqlite3 *d; CHECK(sqlite3_open_v2(path, &d, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK, "open db");
+    exec_ok(d, sql); CHECK(sqlite3_close(d) == SQLITE_OK, "close db");
+}
+static void engine_sql(const char *sql){ char p[600]; engine_path(p, sizeof p, "m.db"); sql_on(p, sql); }
+static void disc_sql(const char *sql){ sql_on(g_disc, sql); }
+
+/* Card, song.db and an Engine library (rollback journal) at schema maj.min.pat with uuid "U1" and tracks
+ * 1..6 = a..f.mp3 under ../MUZYKA. Tracks 1..5 are on the Disc; track 6 (f.mp3) is not. full = 0 builds
+ * Playlist without nextListId. */
+static void world(const char *name, int maj, int min, int pat, int full){
+    char cmd[1500], p[600];
+    snprintf(g_card, sizeof g_card, CARD_BASE "/%s", name);
+    snprintf(g_disc, sizeof g_disc, CARD_BASE "/%s.song.db", name);
+    snprintf(cmd, sizeof cmd, "rm -rf '%s' '%s' && mkdir -p '%s/Engine Library/Database2'", g_card, g_disc, g_card);
+    CHECK(system(cmd) == 0, "card dir");
+    engine_path(p, sizeof p, "m.db");
+    sqlite3 *d; CHECK(sqlite3_open(p, &d) == SQLITE_OK, "open engine");
+    exec_ok(d, "BEGIN");
+    exec_ok(d, "CREATE TABLE Information(id INTEGER PRIMARY KEY, uuid TEXT, schemaVersionMajor INTEGER, "
+               "schemaVersionMinor INTEGER, schemaVersionPatch INTEGER)");
+    snprintf(cmd, sizeof cmd, "INSERT INTO Information VALUES(1,'U1',%d,%d,%d)", maj, min, pat);
+    exec_ok(d, cmd);
+    exec_ok(d, "CREATE TABLE Track(id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE, filename TEXT, "
+               "fileBytes INTEGER, rating INTEGER)");
+    for(int i = 1; i <= 6; i++){
+        snprintf(cmd, sizeof cmd, "INSERT INTO Track(id,path,filename,fileBytes,rating) VALUES(%d,'../MUZYKA/%c.mp3','%c.mp3',100,0)", i, 'a' + i - 1, 'a' + i - 1);
+        exec_ok(d, cmd);
+    }
+    exec_ok(d, full ? "CREATE TABLE Playlist(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, parentListId INTEGER, "
+                      "isPersisted BOOLEAN, nextListId INTEGER, lastEditTime DATETIME, isExplicitlyExported BOOLEAN)"
+                    : "CREATE TABLE Playlist(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, parentListId INTEGER, "
+                      "isPersisted BOOLEAN, lastEditTime DATETIME, isExplicitlyExported BOOLEAN)");
+    exec_ok(d, "CREATE TABLE PlaylistEntity(id INTEGER PRIMARY KEY AUTOINCREMENT, listId INTEGER, trackId INTEGER, "
+               "databaseUuid TEXT, nextEntityId INTEGER, membershipReference INTEGER)");
+    exec_ok(d, "COMMIT");
+    CHECK(sqlite3_close(d) == SQLITE_OK, "close engine");
+    CHECK(sqlite3_open(g_disc, &d) == SQLITE_OK, "open disc");
+    exec_ok(d, "CREATE TABLE SONG(ID INTEGER PRIMARY KEY, PATH TEXT, IS_CUE INT, IS_ISO INT)");
+    exec_ok(d, "CREATE TABLE PLAYLIST_INFO(ID INTEGER PRIMARY KEY, NAME TEXT, ADD_TIME INT8)");
+    for(int i = 0; i < 5; i++){
+        snprintf(cmd, sizeof cmd, "INSERT INTO SONG(PATH,IS_CUE,IS_ISO) VALUES('%s/MUZYKA/%c.mp3',0,0)", g_card, 'a' + i);
+        exec_ok(d, cmd);
+    }
+    CHECK(sqlite3_close(d) == SQLITE_OK, "close disc");
+    g_cfg.card_root = g_card; g_cfg.disc_db = g_disc; g_cfg.abort_fn = NULL; g_cfg.abort_ctx = NULL; g_cfg.now = 1000;
+}
+
+/* "<card>/MUZYKA/<x>.mp3" */
+static const char *song(char x){
+    static char ring[8][400]; static int k;
+    char *b = ring[k++ % 8];
+    snprintf(b, 400, "%s/MUZYKA/%c.mp3", g_card, x);
+    return b;
+}
+static int op_is(const epl_plan *p, size_t i, epl_kind kind, const char *name, const char *paths){
+    if(i >= p->nops) return 0;
+    const epl_op *o = &p->ops[i];
+    if(o->kind != kind || !o->name || strcmp(o->name, name)) return 0;
+    size_t n = strlen(paths);
+    if(o->npaths != n) return 0;
+    for(size_t k = 0; k < n; k++) if(strcmp(o->paths[k], song(paths[k]))) return 0;
+    return 1;
+}
+static void touch(const char *path){ FILE *f = fopen(path, "w"); CHECK(f != NULL, "touch"); fclose(f); }
+
+static void c_prepare_first_import(void){
+    world("first_import", 3, 0, 3, 1);
+    engine_sql("INSERT INTO Playlist(id,title,parentListId,isPersisted,nextListId) VALUES(1,'DnB',0,1,3),(2,'Liquid',1,1,0),(3,'Chill',0,1,0);"
+               "INSERT INTO PlaylistEntity(id,listId,trackId,databaseUuid,nextEntityId) VALUES"
+               "(10,1,1,'U1',11),(11,1,2,'U1',0),(12,2,3,'U1',0);");
+    epl_plan p; memset(&p, 0, sizeof p);
+    CHECK(epl_prepare(&g_cfg, &p) == ED_OK, "ok");
+    CHECK(p.nops == 2, "two ops, Chill is empty");
+    CHECK(op_is(&p, 0, EPL_CREATE, "DnB", "ab"), "create DnB [a,b]");
+    CHECK(op_is(&p, 1, EPL_CREATE, "DnB / Liquid", "c"), "create DnB / Liquid [c]");
+    CHECK(p.ops[0].list_id == 1 && p.ops[1].list_id == 2 && !strcmp(p.ops[0].uuid, "U1"), "ids and uuid");
+    CHECK(strlen(p.ops[0].hash) == EPL_HASH_LEN, "hash set");
+    CHECK(p.stamp[0] != 0, "stamp for the apply");
+    epl_plan_free(&p);
+    CASE_DONE();
+}
+
+static void c_prepare_entity_order_follows_chain(void){
+    world("entity_order", 3, 0, 3, 1);
+    engine_sql("INSERT INTO Playlist(id,title,parentListId,isPersisted,nextListId) VALUES(1,'L',0,1,0);"
+               "INSERT INTO PlaylistEntity(id,listId,trackId,databaseUuid,nextEntityId) VALUES"
+               "(10,1,1,'U1',12),(11,1,2,'U1',10),(12,1,3,'U1',0);");
+    epl_plan p; memset(&p, 0, sizeof p);
+    CHECK(epl_prepare(&g_cfg, &p) == ED_OK && p.nops == 1, "one op");
+    CHECK(op_is(&p, 0, EPL_CREATE, "L", "bac"), "chain 11,10,12 gives b,a,c");
+    epl_plan_free(&p);
+    CASE_DONE();
+}
+
+static void c_prepare_skips_foreign_and_unmatched(void){
+    world("foreign", 3, 0, 3, 1);
+    engine_sql("INSERT INTO Playlist(id,title,parentListId,isPersisted,nextListId) VALUES(1,'Mixed',0,1,2),(2,'OnlyGone',0,1,0);"
+               "INSERT INTO PlaylistEntity(id,listId,trackId,databaseUuid,nextEntityId) VALUES"
+               "(1,1,1,'U1',2),(2,1,2,'other',3),(3,1,6,'U1',0),"
+               "(4,2,3,'other',5),(5,2,6,'U1',0);");
+    epl_plan p; memset(&p, 0, sizeof p);
+    CHECK(epl_prepare(&g_cfg, &p) == ED_OK, "ok");
+    CHECK(p.nops == 1 && op_is(&p, 0, EPL_CREATE, "Mixed", "a"), "only the matched own entry; OnlyGone gets no op");
+    epl_plan_free(&p);
+    CASE_DONE();
+}
+
+static void c_prepare_broken_chain_orders_by_id(void){
+    world("broken_chain", 3, 0, 3, 1);
+    engine_sql("INSERT INTO Playlist(id,title,parentListId,isPersisted,nextListId) VALUES(1,'L',0,1,0);"
+               "INSERT INTO PlaylistEntity(id,listId,trackId,databaseUuid,nextEntityId) VALUES"
+               "(30,1,3,'U1',0),(20,1,2,'U1',0);");
+    epl_plan p; memset(&p, 0, sizeof p);
+    CHECK(epl_prepare(&g_cfg, &p) == ED_OK && p.nops == 1, "one op");
+    CHECK(op_is(&p, 0, EPL_CREATE, "L", "bc"), "two tails: ascending entity id gives b (20), c (30)");
+    epl_plan_free(&p);
+    CASE_DONE();
+}
+
+static void c_prepare_unchanged_stamp(void){
+    char wal[700];
+    world("unchanged", 3, 0, 3, 1);
+    epl_plan p; memset(&p, 0, sizeof p);
+    CHECK(epl_prepare(&g_cfg, &p) == ED_OK && p.nops == 0, "zero ops first");
+    epl_plan_free(&p);
+    snprintf(wal, sizeof wal, "%s/Engine Library/Database2/m.db-wal", g_card);
+    touch(wal);
+    CHECK(epl_prepare(&g_cfg, &p) == ED_UNCHANGED, "stamp equal: unchanged, not unsupported");
+    CHECK(p.nops == 0, "no ops");
+    CASE_DONE();
+}
+
+static void c_prepare_wal_refused(void){
+    char wal[700];
+    world("wal", 3, 0, 3, 1);
+    engine_sql("INSERT INTO Playlist(id,title,parentListId,isPersisted,nextListId) VALUES(1,'L',0,1,0);"
+               "INSERT INTO PlaylistEntity(id,listId,trackId,databaseUuid,nextEntityId) VALUES(1,1,1,'U1',0);");
+    snprintf(wal, sizeof wal, "%s/Engine Library/Database2/m.db-wal", g_card);
+    touch(wal);
+    epl_plan p; memset(&p, 0, sizeof p);
+    CHECK(epl_prepare(&g_cfg, &p) == ED_UNSUPPORTED, "wal refused");
+    CHECK(p.nops == 0 && p.ops == NULL, "no plan");
+    CASE_DONE();
+}
+
+static void c_prepare_unknown_schema(void){
+    world("schema", 3, 1, 0, 1);
+    epl_plan p; memset(&p, 0, sizeof p);
+    CHECK(epl_prepare(&g_cfg, &p) == ED_UNSUPPORTED, "3.1.0 refused");
+    CHECK(p.nops == 0, "no plan");
+    CASE_DONE();
+}
+
+static void c_prepare_missing_playlist_column(void){
+    world("nocol", 3, 0, 3, 0);
+    epl_plan p; memset(&p, 0, sizeof p);
+    CHECK(epl_prepare(&g_cfg, &p) == ED_UNSUPPORTED, "Playlist without nextListId refused");
+    CHECK(p.nops == 0, "no plan");
+    CASE_DONE();
+}
+
+static void c_prepare_no_library(void){
+    world("nolib", 3, 0, 3, 1);
+    char p1[600]; engine_path(p1, sizeof p1, "m.db"); CHECK(unlink(p1) == 0, "remove m.db");
+    sqlite3 *d; CHECK(sqlite3_open(g_disc, &d) == SQLITE_OK, "open disc");
+    exec_ok(d, ED_DISC_DDL); exec_ok(d, EPL_DISC_DDL);
+    CHECK(epl_identity_put(d, "U1", 1, 5, "DnB", "h") == 1, "identity");
+    sqlite3_close(d);
+    epl_plan p; memset(&p, 0, sizeof p);
+    CHECK(epl_prepare(&g_cfg, &p) == ED_NO_LIBRARY, "no library");
+    CHECK(p.nops == 0, "no plan");
+    CHECK(sqlite3_open(g_disc, &d) == SQLITE_OK, "reopen disc");
+    epl_ident *v = NULL; size_t n = 0;
+    CHECK(epl_identity_load(d, &v, &n) == 1 && n == 1 && v[0].pid == 5 && !strcmp(v[0].name, "DnB") && !strcmp(v[0].hash, "h"), "identity unchanged");
+    epl_idents_free(v, n);
+    sqlite3_close(d);
+    CASE_DONE();
+}
+
+static unsigned char *slurp(const char *path, long *n){
+    FILE *f = fopen(path, "rb"); CHECK(f != NULL, "open for read");
+    fseek(f, 0, SEEK_END); *n = ftell(f); fseek(f, 0, SEEK_SET);
+    unsigned char *b = malloc((size_t)*n + 1); CHECK(b != NULL, "malloc");
+    CHECK(fread(b, 1, (size_t)*n, f) == (size_t)*n, "read"); fclose(f);
+    return b;
+}
+
+static void c_prepare_engine_untouched(void){
+    world("untouched", 3, 0, 3, 1);
+    engine_sql("INSERT INTO Playlist(id,title,parentListId,isPersisted,nextListId) VALUES(1,'L',0,1,0);"
+               "INSERT INTO PlaylistEntity(id,listId,trackId,databaseUuid,nextEntityId) VALUES(1,1,1,'U1',0);");
+    char mp[600], jp[700], wp[700], sp[700];
+    engine_path(mp, sizeof mp, "m.db");
+    snprintf(jp, sizeof jp, "%s-journal", mp); snprintf(wp, sizeof wp, "%s-wal", mp); snprintf(sp, sizeof sp, "%s-shm", mp);
+    long n0, n1;
+    unsigned char *b0 = slurp(mp, &n0);
+    struct stat s0, s1;
+    CHECK(stat(mp, &s0) == 0, "stat before");
+    epl_plan p; memset(&p, 0, sizeof p);
+    CHECK(epl_prepare(&g_cfg, &p) == ED_OK && p.nops == 1, "prepare returns an op");
+    unsigned char *b1 = slurp(mp, &n1);
+    CHECK(stat(mp, &s1) == 0, "stat after");
+    CHECK(n0 == n1 && memcmp(b0, b1, (size_t)n0) == 0, "m.db byte-identical");
+    CHECK(s0.st_mtim.tv_sec == s1.st_mtim.tv_sec && s0.st_mtim.tv_nsec == s1.st_mtim.tv_nsec, "mtime unchanged");
+    CHECK(access(jp, F_OK) != 0 && access(wp, F_OK) != 0 && access(sp, F_OK) != 0, "no journal, wal or shm left");
+    free(b0); free(b1);
+    epl_plan_free(&p);
+    CASE_DONE();
+}
+
+static void c_prepare_zero_ops_writes_stamp(void){
+    world("zero_ops", 3, 0, 3, 1);
+    engine_sql("INSERT INTO Playlist(id,title,parentListId,isPersisted,nextListId) VALUES(1,'DnB',0,1,0);"
+               "INSERT INTO PlaylistEntity(id,listId,trackId,databaseUuid,nextEntityId) VALUES(10,1,1,'U1',11),(11,1,2,'U1',0);");
+    const char *paths[] = { song('a'), song('b') };
+    char hash[EPL_HASH_LEN + 1];
+    epl_hash_paths(paths, 2, hash);
+    sqlite3 *d; CHECK(sqlite3_open(g_disc, &d) == SQLITE_OK, "open disc");
+    exec_ok(d, ED_DISC_DDL); exec_ok(d, EPL_DISC_DDL);
+    exec_ok(d, "INSERT INTO PLAYLIST_INFO(ID,NAME,ADD_TIME) VALUES(5,'DnB',1)");
+    CHECK(epl_identity_put(d, "U1", 1, 5, "DnB", hash) == 1, "identity");
+    sqlite3_close(d);
+    epl_plan p; memset(&p, 0, sizeof p);
+    CHECK(epl_prepare(&g_cfg, &p) == ED_OK && p.nops == 0, "matching identities: no ops");
+    epl_plan_free(&p);
+    CHECK(sqlite3_open(g_disc, &d) == SQLITE_OK, "reopen disc");
+    char st[EPL_STAMP_MAX];
+    CHECK(epl_stamp_get(d, st, sizeof st) == 1 && strchr(st, '|'), "stamp written");
+    sqlite3_close(d);
+    CHECK(epl_prepare(&g_cfg, &p) == ED_UNCHANGED, "next call unchanged");
+    CASE_DONE();
+}
+
+static void c_prepare_disc_name_clash(void){
+    world("clash", 3, 0, 3, 1);
+    engine_sql("INSERT INTO Playlist(id,title,parentListId,isPersisted,nextListId) VALUES(1,'DnB',0,1,0);"
+               "INSERT INTO PlaylistEntity(id,listId,trackId,databaseUuid,nextEntityId) VALUES(1,1,1,'U1',0);");
+    disc_sql("INSERT INTO PLAYLIST_INFO(ID,NAME,ADD_TIME) VALUES(3,'dnb',1)");
+    epl_plan p; memset(&p, 0, sizeof p);
+    CHECK(epl_prepare(&g_cfg, &p) == ED_OK && p.nops == 1, "one op");
+    CHECK(op_is(&p, 0, EPL_CREATE, "DnB (Engine)", "a"), "Engine list gets (Engine)");
+    for(size_t i = 0; i < p.nops; i++) CHECK(p.ops[i].pid != 3, "Kamil's playlist untouched");
+    epl_plan_free(&p);
+    CASE_DONE();
+}
+
 int main(void){
     struct { const char *name; void (*fn)(void); } cases[] = {
         {"chain_in_order",           c_chain_in_order},
@@ -421,6 +683,18 @@ int main(void){
         {"decide_missing_pid", c_decide_missing_pid},
         {"decide_never_foreign_pid", c_decide_never_foreign_pid},
         {"gate_cases", c_gate_cases},
+        {"prepare_first_import", c_prepare_first_import},
+        {"prepare_entity_order_follows_chain", c_prepare_entity_order_follows_chain},
+        {"prepare_skips_foreign_and_unmatched", c_prepare_skips_foreign_and_unmatched},
+        {"prepare_broken_chain_orders_by_id", c_prepare_broken_chain_orders_by_id},
+        {"prepare_unchanged_stamp", c_prepare_unchanged_stamp},
+        {"prepare_wal_refused", c_prepare_wal_refused},
+        {"prepare_unknown_schema", c_prepare_unknown_schema},
+        {"prepare_missing_playlist_column", c_prepare_missing_playlist_column},
+        {"prepare_no_library", c_prepare_no_library},
+        {"prepare_engine_untouched", c_prepare_engine_untouched},
+        {"prepare_zero_ops_writes_stamp", c_prepare_zero_ops_writes_stamp},
+        {"prepare_disc_name_clash", c_prepare_disc_name_clash},
     };
     int pass = 0, total = sizeof cases / sizeof cases[0];
     for(int i = 0; i < total; i++){

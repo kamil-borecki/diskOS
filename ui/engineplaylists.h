@@ -77,6 +77,15 @@ void epl_plan_free(epl_plan *p);
 int epl_decide(const char *uuid, const epl_list *lists, size_t nl, const epl_ident *idents, size_t ni,
                const long *pids, size_t np, epl_plan *out);
 
+/* ---- worker side: Engine library into a plan ---- */
+/* Plan the Engine playlists for the card in cfg. Opens song.db itself (with ED_DISC_DDL and EPL_DISC_DDL).
+ * ED_UNCHANGED, without opening Engine, when ed_stamp_now equals the stored stamp. Otherwise reads Engine
+ * through ed_lib_open (so its refusals and failures pass through: ED_NO_LIBRARY, ED_UNSUPPORTED, ED_BUSY,
+ * ED_ERROR, with no plan and no playlist change) and compares the lists with the identity rows. With no
+ * ops it stores the stamp itself and returns ED_OK with an empty plan; with ops it puts the stamp in
+ * out->stamp for the apply to store. out is zeroed first; free it with epl_plan_free. Engine is only read. */
+ed_result epl_prepare(const ed_config *cfg, epl_plan *out);
+
 /* ---- apply gate (pure) ---- */
 typedef enum { EPL_GO, EPL_SKIP_OP, EPL_ABANDON } epl_gate;
 epl_gate epl_apply_gate(int local, int scanning, uint64_t gen_now, uint64_t gen_plan, long open_pid, long op_pid);

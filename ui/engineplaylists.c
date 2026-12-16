@@ -369,3 +369,346 @@ epl_gate epl_apply_gate(int local, int scanning, uint64_t gen_now, uint64_t gen_
     if(op_pid > 0 && op_pid == open_pid) return EPL_SKIP_OP;
     return EPL_GO;
 }
+
+/* ---- worker side: Engine library into a plan ---- */
+#define EPL_BUSY_MS   2000
+#define EPL_MAX_DEPTH 32
+#define EPL_JOIN_CAP  8192
+
+typedef struct { int64_t id, parent, next; char *title; int persisted, seen; } pl_t;
+typedef struct { int64_t id, list, track, next; int own; } en_t;     /* own: databaseUuid is the library's */
+typedef struct { int64_t id; char *base; const char **paths; size_t n; } kept_t;
+typedef struct { int64_t parent, id; size_t idx; } bp_t;
+
+typedef struct {
+    const ed_lib *lib;
+    pl_t *pl; size_t npl;
+    bp_t *byparent;                      /* by (parentListId, id), idx into pl */
+    en_t *en; size_t nen;                /* by (listId, id) */
+    const char *titles[EPL_MAX_DEPTH];
+    kept_t *kept; size_t nkept, capkept;
+    size_t entries, foreign, unmatched;
+    int oom;
+} walk_t;
+
+static int cmp_pl_id(const void *a, const void *b){
+    int64_t x = ((const pl_t *)a)->id, y = ((const pl_t *)b)->id;
+    return x < y ? -1 : x > y;
+}
+static int cmp_en_id(const void *a, const void *b){
+    int64_t x = ((const en_t *)a)->id, y = ((const en_t *)b)->id;
+    return x < y ? -1 : x > y;
+}
+
+static void walk_free(walk_t *w){
+    for(size_t i = 0; i < w->npl; i++) free(w->pl[i].title);
+    for(size_t i = 0; i < w->nkept; i++){ free(w->kept[i].base); free(w->kept[i].paths); }
+    free(w->pl); free(w->byparent); free(w->en); free(w->kept);
+    memset(w, 0, sizeof *w);
+}
+
+static pl_t *pl_find(walk_t *w, int64_t id){
+    pl_t key; key.id = id;
+    return w->npl ? bsearch(&key, w->pl, w->npl, sizeof key, cmp_pl_id) : NULL;
+}
+
+/* lower bound of key in the sorted byparent index */
+static size_t lb_parent(const walk_t *w, int64_t parent){
+    size_t lo = 0, hi = w->npl;
+    while(lo < hi){ size_t m = lo + (hi - lo) / 2; if(w->byparent[m].parent < parent) lo = m + 1; else hi = m; }
+    return lo;
+}
+
+/* Entities of one list: order the whole chain, then drop the other library's and the unmatched. Keeps the
+ * list when at least one path remains. */
+static void visit_list(walk_t *w, const pl_t *p, size_t depth){
+    size_t lo = 0, hi = w->nen;
+    while(lo < hi){ size_t m = lo + (hi - lo) / 2; if(w->en[m].list < p->id) lo = m + 1; else hi = m; }
+    size_t end = lo;
+    while(end < w->nen && w->en[end].list == p->id) end++;
+    size_t n = end - lo;
+    if(n == 0) return;
+    epl_link *lk = malloc(n * sizeof *lk);
+    int64_t *ord = malloc(n * sizeof *ord);
+    const char **paths = malloc(n * sizeof *paths);
+    if(!lk || !ord || !paths){ free(lk); free(ord); free(paths); w->oom = 1; return; }
+    for(size_t i = 0; i < n; i++){ lk[i].id = w->en[lo + i].id; lk[i].next = w->en[lo + i].next; }
+    if(!epl_chain_order(lk, n, ord))
+        fprintf(stderr, "engineplaylists: list %lld: entity chain broken, ordered by id\n", (long long)p->id);
+    size_t np = 0;
+    for(size_t i = 0; i < n; i++){
+        en_t key; key.id = ord[i];
+        const en_t *e = bsearch(&key, w->en + lo, n, sizeof key, cmp_en_id);
+        if(!e) continue;
+        if(!e->own){ w->foreign++; continue; }
+        const char *path = ed_lib_disc_path(w->lib, e->track);
+        if(!path){ w->unmatched++; continue; }
+        paths[np++] = path;
+    }
+    free(lk); free(ord);
+    if(np == 0){ free(paths); return; }
+    char buf[EPL_JOIN_CAP];
+    w->titles[depth - 1] = p->title;
+    if(!epl_join_path(w->titles, depth, buf, sizeof buf)){
+        fprintf(stderr, "engineplaylists: list %lld skipped: name too long\n", (long long)p->id);
+        free(paths);
+        return;
+    }
+    if(w->nkept == w->capkept){
+        size_t nc = w->capkept ? w->capkept * 2 : 16;
+        kept_t *k = realloc(w->kept, nc * sizeof *k);
+        if(!k){ free(paths); w->oom = 1; return; }
+        w->kept = k; w->capkept = nc;
+    }
+    kept_t *k = &w->kept[w->nkept];
+    k->id = p->id; k->paths = paths; k->n = np; k->base = strdup(buf);
+    if(!k->base){ free(paths); w->oom = 1; return; }
+    w->nkept++;
+    w->entries += np;
+}
+
+/* Depth first from parent, siblings by nextListId. Lists not reached from parent 0 (missing parent,
+ * parent cycle) are never seen. */
+static void walk(walk_t *w, int64_t parent, size_t depth){
+    size_t lo = lb_parent(w, parent), hi = lo;
+    while(hi < w->npl && w->byparent[hi].parent == parent) hi++;
+    size_t n = hi - lo;
+    if(n == 0 || w->oom) return;
+    epl_link *lk = malloc(n * sizeof *lk);
+    int64_t *ord = malloc(n * sizeof *ord);
+    if(!lk || !ord){ free(lk); free(ord); w->oom = 1; return; }
+    for(size_t i = 0; i < n; i++){
+        const pl_t *c = &w->pl[w->byparent[lo + i].idx];
+        lk[i].id = c->id; lk[i].next = c->next;
+    }
+    if(!epl_chain_order(lk, n, ord))
+        fprintf(stderr, "engineplaylists: lists under %lld: sibling chain broken, ordered by id\n", (long long)parent);
+    for(size_t i = 0; i < n && !w->oom; i++){
+        pl_t *c = pl_find(w, ord[i]);
+        if(!c) continue;
+        c->seen = 1;
+        if(depth >= EPL_MAX_DEPTH){
+            fprintf(stderr, "engineplaylists: list %lld skipped: nested deeper than %d\n", (long long)c->id, EPL_MAX_DEPTH);
+            continue;
+        }
+        w->titles[depth] = c->title;
+        if(c->persisted) visit_list(w, c, depth + 1);
+        walk(w, c->id, depth + 1);
+    }
+    free(lk); free(ord);
+}
+
+static int cmp_parent(const void *a, const void *b){
+    const bp_t *x = a, *y = b;
+    if(x->parent != y->parent) return x->parent < y->parent ? -1 : 1;
+    return x->id < y->id ? -1 : x->id > y->id;
+}
+
+static int read_playlists(sqlite3 *eng, walk_t *w){
+    sqlite3_stmt *st = prep(eng, "read Playlist", "SELECT id, title, parentListId, nextListId, isPersisted FROM Playlist ORDER BY id;");
+    if(!st) return 0;
+    size_t cap = 0;
+    int rc;
+    while((rc = sqlite3_step(st)) == SQLITE_ROW){
+        if(w->npl == cap){
+            size_t nc = cap ? cap * 2 : 64;
+            pl_t *q = realloc(w->pl, nc * sizeof *q);
+            if(!q){ sqlite3_finalize(st); return 0; }
+            w->pl = q; cap = nc;
+        }
+        pl_t *p = &w->pl[w->npl];
+        memset(p, 0, sizeof *p);
+        p->id = sqlite3_column_int64(st, 0);
+        p->parent = sqlite3_column_int64(st, 2);   /* NULL reads as 0 */
+        p->next = sqlite3_column_int64(st, 3);
+        p->persisted = sqlite3_column_type(st, 4) == SQLITE_NULL || sqlite3_column_int(st, 4) != 0;
+        if(sqlite3_column_type(st, 1) != SQLITE_NULL && !(p->title = dup_col(st, 1))){ sqlite3_finalize(st); return 0; }
+        w->npl++;
+    }
+    if(rc != SQLITE_DONE) fprintf(stderr, "engineplaylists: read Playlist step: %s\n", sqlite3_errmsg(eng));
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE;
+}
+
+static int read_entities(sqlite3 *eng, const char *uuid, walk_t *w){
+    sqlite3_stmt *st = prep(eng, "read PlaylistEntity",
+        "SELECT id, listId, trackId, databaseUuid, nextEntityId FROM PlaylistEntity ORDER BY listId, id;");
+    if(!st) return 0;
+    size_t cap = 0;
+    int rc;
+    while((rc = sqlite3_step(st)) == SQLITE_ROW){
+        if(w->nen == cap){
+            size_t nc = cap ? cap * 2 : 256;
+            en_t *q = realloc(w->en, nc * sizeof *q);
+            if(!q){ sqlite3_finalize(st); return 0; }
+            w->en = q; cap = nc;
+        }
+        en_t *e = &w->en[w->nen++];
+        const char *u = (const char *)sqlite3_column_text(st, 3);
+        e->id = sqlite3_column_int64(st, 0);
+        e->list = sqlite3_column_int64(st, 1);
+        e->track = sqlite3_column_int64(st, 2);
+        e->next = sqlite3_column_int64(st, 4);      /* NULL reads as 0 */
+        e->own = u && !strcmp(u, uuid);
+    }
+    if(rc != SQLITE_DONE) fprintf(stderr, "engineplaylists: read PlaylistEntity step: %s\n", sqlite3_errmsg(eng));
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE;
+}
+
+typedef struct { long id; char *name; } dname_t;
+
+/* PLAYLIST_INFO: every PID, and the names of the playlists that are not Engine's. A missing table means none. */
+static int read_disc_playlists(sqlite3 *d, const epl_ident *ids, size_t ni, long **pids, size_t *np, char ***names, size_t *nn){
+    *pids = NULL; *np = 0; *names = NULL; *nn = 0;
+    sqlite3_stmt *st = prep(d, "PLAYLIST_INFO exists", "SELECT 1 FROM sqlite_master WHERE type='table' AND name='PLAYLIST_INFO';");
+    if(!st) return 0;
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if(rc == SQLITE_DONE) return 1;
+    if(rc != SQLITE_ROW){ fprintf(stderr, "engineplaylists: PLAYLIST_INFO exists step: %s\n", sqlite3_errmsg(d)); return 0; }
+    st = prep(d, "read PLAYLIST_INFO", "SELECT ID, NAME FROM PLAYLIST_INFO;");
+    if(!st) return 0;
+    size_t cap = 0;
+    while((rc = sqlite3_step(st)) == SQLITE_ROW){
+        if(*np == cap){
+            size_t nc = cap ? cap * 2 : 32;
+            long *a = realloc(*pids, nc * sizeof *a);
+            if(!a) goto fail;
+            *pids = a;
+            char **b = realloc(*names, nc * sizeof *b);
+            if(!b) goto fail;
+            *names = b; cap = nc;
+        }
+        long id = (long)sqlite3_column_int64(st, 0);
+        (*pids)[(*np)++] = id;
+        int own = 0;
+        for(size_t i = 0; i < ni; i++) if(ids[i].pid == id){ own = 1; break; }
+        if(!own){
+            char *nm = dup_col(st, 1);
+            if(!nm) goto fail;
+            (*names)[(*nn)++] = nm;
+        }
+    }
+    if(rc != SQLITE_DONE){ fprintf(stderr, "engineplaylists: read PLAYLIST_INFO step: %s\n", sqlite3_errmsg(d)); goto fail; }
+    sqlite3_finalize(st);
+    return 1;
+fail:
+    sqlite3_finalize(st);
+    free(*pids); *pids = NULL; *np = 0;
+    for(size_t i = 0; i < *nn; i++) free((*names)[i]);
+    free(*names); *names = NULL; *nn = 0;
+    return 0;
+}
+
+static int open_song_db(const char *path, sqlite3 **out){
+    sqlite3 *d = NULL;
+    int rc = sqlite3_open_v2(path, &d, SQLITE_OPEN_READWRITE, NULL);
+    if(rc == SQLITE_OK){
+        sqlite3_busy_timeout(d, EPL_BUSY_MS);
+        if((rc = sqlite3_exec(d, ED_DISC_DDL, 0, 0, 0)) == SQLITE_OK) rc = sqlite3_exec(d, EPL_DISC_DDL, 0, 0, 0);
+    }
+    if(rc != SQLITE_OK){
+        fprintf(stderr, "engineplaylists: song.db: %s\n", d ? sqlite3_errmsg(d) : sqlite3_errstr(rc));
+        int busy = (rc & 0xff) == SQLITE_BUSY || (rc & 0xff) == SQLITE_LOCKED;
+        sqlite3_close(d);
+        return busy ? 2 : 0;
+    }
+    *out = d;
+    return 1;
+}
+
+static void log_oom(void){ fprintf(stderr, "engineplaylists: out of memory\n"); }
+
+ed_result epl_prepare(const ed_config *cfg, epl_plan *out){
+    if(!out) return ED_ERROR;
+    memset(out, 0, sizeof *out);
+    if(!cfg || !cfg->disc_db || !cfg->card_root){ fprintf(stderr, "engineplaylists: refused: incomplete config\n"); return ED_ERROR; }
+    sqlite3 *disc = NULL;
+    int o = open_song_db(cfg->disc_db, &disc);
+    if(o != 1) return o == 2 ? ED_BUSY : ED_ERROR;
+
+    ed_result res = ED_ERROR;
+    ed_lib *lib = NULL;
+    walk_t w; memset(&w, 0, sizeof w);
+    epl_ident *ids = NULL; size_t ni = 0;
+    long *pids = NULL; size_t np = 0;
+    char **dnames = NULL; size_t nd = 0;
+    epl_name_in *nin = NULL; epl_list *lists = NULL;
+    char stamp[EPL_STAMP_MAX], old[EPL_STAMP_MAX];
+
+    res = ed_stamp_now(cfg, disc, stamp, sizeof stamp);
+    if(res != ED_OK) goto done;
+    res = ED_ERROR;
+    int g = epl_stamp_get(disc, old, sizeof old);
+    if(g < 0) goto done;
+    if(g == 1 && !strcmp(old, stamp)){ res = ED_UNCHANGED; goto done; }
+
+    if((res = ed_lib_open(cfg, &lib)) != ED_OK) goto done;
+    res = ED_ERROR;
+    sqlite3 *eng = ed_lib_engine(lib);
+    {
+        static const char *const pcols[] = { "id", "title", "parentListId", "nextListId", "isPersisted" };
+        static const char *const ecols[] = { "id", "listId", "trackId", "databaseUuid", "nextEntityId" };
+        const char *miss = NULL; int rc;
+        int h = ed_has_cols(eng, "PRAGMA table_info(Playlist);", pcols, 5, &miss, &rc);
+        if(h < 0){ fprintf(stderr, "engineplaylists: Playlist columns: %s\n", sqlite3_errmsg(eng)); goto done; }
+        if(!h){ fprintf(stderr, "engineplaylists: refused: Engine Playlist has no %s column\n", miss); res = ED_UNSUPPORTED; goto done; }
+        h = ed_has_cols(eng, "PRAGMA table_info(PlaylistEntity);", ecols, 5, &miss, &rc);
+        if(h < 0){ fprintf(stderr, "engineplaylists: PlaylistEntity columns: %s\n", sqlite3_errmsg(eng)); goto done; }
+        if(!h){ fprintf(stderr, "engineplaylists: refused: Engine PlaylistEntity has no %s column\n", miss); res = ED_UNSUPPORTED; goto done; }
+    }
+    w.lib = lib;
+    if(!read_playlists(eng, &w) || !read_entities(eng, ed_lib_uuid(lib), &w)){ log_oom(); goto done; }
+    if(w.npl){
+        if(!(w.byparent = malloc(w.npl * sizeof *w.byparent))){ log_oom(); goto done; }
+        for(size_t i = 0; i < w.npl; i++){ w.byparent[i].parent = w.pl[i].parent; w.byparent[i].id = w.pl[i].id; w.byparent[i].idx = i; }
+        qsort(w.byparent, w.npl, sizeof *w.byparent, cmp_parent);
+    }
+    walk(&w, 0, 0);
+    if(w.oom){ log_oom(); goto done; }
+    for(size_t i = 0; i < w.npl; i++)
+        if(!w.pl[i].seen) fprintf(stderr, "engineplaylists: list %lld skipped: missing parent or parent cycle\n", (long long)w.pl[i].id);
+
+    if(!epl_identity_load(disc, &ids, &ni)) goto done;
+    if(!read_disc_playlists(disc, ids, ni, &pids, &np, &dnames, &nd)){ log_oom(); goto done; }
+
+    size_t nl = w.nkept;
+    if(nl){
+        nin = calloc(nl, sizeof *nin);
+        lists = calloc(nl, sizeof *lists);
+        if(!nin || !lists){ log_oom(); goto done; }
+        for(size_t i = 0; i < nl; i++){ nin[i].list_id = w.kept[i].id; nin[i].base = w.kept[i].base; }
+        epl_make_names(nin, nl, (const char *const *)dnames, nd);
+        for(size_t i = 0; i < nl; i++){
+            lists[i].list_id = w.kept[i].id;
+            lists[i].name = nin[i].name;
+            lists[i].paths = (char **)w.kept[i].paths;
+            lists[i].npaths = w.kept[i].n;
+            epl_hash_paths((const char *const *)w.kept[i].paths, w.kept[i].n, lists[i].hash);
+        }
+    }
+    if(!epl_decide(ed_lib_uuid(lib), lists, nl, ids, ni, pids, np, out)){ log_oom(); goto done; }
+
+    size_t cnt[4] = { 0, 0, 0, 0 };
+    for(size_t i = 0; i < out->nops; i++) cnt[out->ops[i].kind]++;
+    fprintf(stderr, "engineplaylists: plan ok: lists %zu, entries %zu, foreign %zu, unmatched %zu, ops %zu/%zu/%zu/%zu\n",
+            nl, w.entries, w.foreign, w.unmatched, cnt[EPL_CREATE], cnt[EPL_REPLACE], cnt[EPL_RENAME], cnt[EPL_DELETE]);
+
+    /* The read transaction on Engine ends before the song.db write. */
+    ed_lib_close(lib); lib = NULL;
+    if(out->nops == 0){
+        if(!epl_stamp_set(disc, stamp)){ epl_plan_free(out); goto done; }
+    } else snprintf(out->stamp, sizeof out->stamp, "%s", stamp);
+    res = ED_OK;
+done:
+    if(res != ED_OK) epl_plan_free(out);
+    ed_lib_close(lib);
+    walk_free(&w);
+    epl_idents_free(ids, ni);
+    free(pids);
+    for(size_t i = 0; i < nd; i++) free(dnames[i]);
+    free(dnames); free(nin); free(lists);
+    sqlite3_close(disc);
+    return res;
+}
