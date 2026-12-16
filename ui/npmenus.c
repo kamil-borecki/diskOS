@@ -87,6 +87,7 @@ void npmenu_rating_changed(void){   /* UI thread; ratings_get reads internal fla
     snprintf(g_rating_path, sizeof g_rating_path, "%s", g_path);
     g_rating = r > 0 ? r : 0;
     rating_refresh();               /* an open picker is left alone; it reads the rating when it opens */
+    ui_np_rating_changed();
 }
 
 /* first artist token (so "A, B" -> "A" matches the split Artists browse) */
@@ -204,6 +205,7 @@ static void rate_star_cb(lv_event_t *e){
     if(!ratings_set(path, want)){ ui_toast("Couldn't save the rating"); return; }
     g_rating = want;
     rating_refresh();
+    ui_np_rating_changed();
     if(want == 0) ui_toast("Rating cleared");
     else if(want == 1) ui_toast("Rated 1 star");
     else { char m[40]; snprintf(m, sizeof m, tr("Rated %d stars"), want); ui_toast(m); }
@@ -243,11 +245,14 @@ static void rate_open(void){
     ui_dialog_button(&d, tr("Cancel"), THEME_CLR_TEXT_SECONDARY, rate_cancel_cb, "npmenus.rate_cancel");
     ui_dialog_finalize(&d);
 }
-static void ctx_rating_cb(lv_event_t *e){
-    if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
+void npmenu_rate_open(void){
     const char *why = rating_refusal();
     if(why){ ui_toast(why); return; }
     rate_open();
+}
+static void ctx_rating_cb(lv_event_t *e){
+    if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
+    npmenu_rate_open();
 }
 static void rating_row_deleted_cb(lv_event_t *e){ (void)e; g_rating_row = g_rating_stars = NULL; }
 void npmenu_create(lv_obj_t *root){

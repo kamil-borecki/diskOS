@@ -16,6 +16,8 @@
 #include "wifi.h"
 #include "playback.h"
 #include "musicdb.h"   /* persistent per-song accent cache */
+#include "ratings.h"
+#include "stars.h"
 #include "bookmeta.h"
 #include "books.h"
 #include "artcache.h"   /* persistent decoded-cover cache on SD */
@@ -46,8 +48,6 @@ int ui_screen_backlight_on(void);
 
 
 LV_FONT_DECLARE(font_icons_28)
-#define HEART_FILLED  "\xEF\x80\x84"   /* FA f004 solid heart */
-#define HEART_OUTLINE "\xEF\x82\x8A"   /* FA f08a outline heart */
 #define MOON_ICON     "\xEF\x86\x86"   /* FA f186 moon (audiobook sleep timer) */
 #define MODE_ARROW    "\xEF\x85\xB8"   /* FA f178 long-arrow-right (sequential) */
 
@@ -75,18 +75,13 @@ static lv_obj_t *btn_pp;
 static lv_obj_t *btn_prev;
 static lv_obj_t *btn_next;
 static lv_obj_t *btn_fav;
-static lv_obj_t *fav_icon;
+static lv_obj_t *fav_icon;       /* rating number; name retained for the theme layout contract */
+static lv_obj_t *rating_star;
 static lv_obj_t *btn_sleep;    /* audiobook sleep-timer moon (occupies the heart slot for books) */
 static lv_obj_t *sleep_icon;
-static int g_np_fav, g_np_have, g_fav_px, g_fav_py;
-/* Optimistic-favourite hold: a heart tap flips the widget + sends 0104 before the player
- * confirms via a2. Position (a1) frames trigger a full NP refresh from the OLD is_favorite,
- * which would flip the heart back. We hold the tapped value for this exact track until the
- * player confirms it, the track changes, or a timeout - so the heart doesn't visibly bounce. */
+static int g_np_rating, g_np_have, g_rating_px, g_rating_py;
 static char g_np_curpath[TRACK_PATH_MAX];
-static int  g_favp_active = 0, g_favp_val = 0;
-static uint32_t g_favp_set = 0;
-static char g_favp_path[TRACK_PATH_MAX];
+static char g_np_rating_path[TRACK_PATH_MAX];
 static lv_obj_t *btn_mode;
 static lv_obj_t *mode_icon;
 static lv_obj_t *mode_one;
@@ -720,7 +715,8 @@ static void apply_accent(void)
         else lv_obj_set_style_text_color(btn_pp, accent, LV_PART_MAIN);
     }
 
-    if(fav_icon && g_np_fav) {
+    if(rating_star) lv_obj_invalidate(rating_star);
+    if(fav_icon && g_np_rating > 0) {
         lv_obj_set_style_text_color(fav_icon, accent, LV_PART_MAIN);
     }
 
@@ -1083,48 +1079,67 @@ lv_obj_t *kit_edge_header(lv_obj_t *root, const char *title, lv_event_cb_t back_
     return t;
 }
 
-/* Favorites heart on Now Playing: filled+accent when the current track is a
- * favorite, outline+grey otherwise. Tap toggles it (movement-guarded so a swipe
- * doesn't accidentally favorite). The 0104 command is sent via ui_set_favorite. */
-static void fav_refresh(int on, int have)
+/* Rating on Now Playing: an empty star for unrated, a filled star plus 1..5 for
+ * a rated track. Tap opens the same picker as the context-menu Rating row. */
+static void np_rating_paint(int rating, int have)
 {
-    g_np_fav = on; g_np_have = have;
-    if(!btn_fav || !fav_icon) return;
+    g_np_rating = rating; g_np_have = have;
+    if(!btn_fav || !fav_icon || !rating_star) return;
     /* every playback update lands here: change only what differs (each set marks the shared screen for layout) */
     if(have == lv_obj_has_flag(btn_fav, LV_OBJ_FLAG_HIDDEN)){
         if(have) lv_obj_remove_flag(btn_fav, LV_OBJ_FLAG_HIDDEN);
         else     lv_obj_add_flag(btn_fav, LV_OBJ_FLAG_HIDDEN);
     }
-    /* Favourite is refused while casting (ui_set_favorite): the heart is shown dimmed like the QS tile and the menu row; a tap says why. Only a change touches it. */
+    /* A receiver has no local path to rate. The shared picker supplies the precise refusal toast. */
     lv_opa_t want_opa = playback_source() != PB_SRC_LOCAL ? LV_OPA_50 : LV_OPA_COVER;
     if(lv_obj_get_style_opa(btn_fav, LV_PART_MAIN) != want_opa) lv_obj_set_style_opa(btn_fav, want_opa, 0);
-    set_label_text_changed(fav_icon, on ? HEART_FILLED : HEART_OUTLINE);
-    lv_color_t c = on ? accent : TC(TEXT_MUTED);
-    if(!lv_color_eq(lv_obj_get_style_text_color(fav_icon, LV_PART_MAIN), c)) lv_obj_set_style_text_color(fav_icon, c, LV_PART_MAIN);
+    stars_set(rating_star, rating > 0 ? 1 : 0);
+    if(rating > 0){
+        char value[4]; snprintf(value, sizeof value, "%d", rating);
+        set_label_text_changed(fav_icon, value);
+        lv_obj_remove_flag(fav_icon, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_text_color(fav_icon, accent, LV_PART_MAIN);
+    } else {
+        lv_obj_add_flag(fav_icon, LV_OBJ_FLAG_HIDDEN);
+    }
 }
 
-static void fav_click_cb(lv_event_t *e)
+static void np_rating_refresh(const char *path, int have, int force)
 {
-    if(ui_receiver_active()) return;
+    if(!have || !path || !path[0]){
+        g_np_rating_path[0] = 0;
+        np_rating_paint(0, 0);
+        return;
+    }
+    if(force || strcmp(g_np_rating_path, path) != 0){
+        snprintf(g_np_rating_path, sizeof g_np_rating_path, "%s", path);
+        int rating = ratings_get(path);
+        g_np_rating = rating > 0 ? rating : 0;
+    }
+    np_rating_paint(g_np_rating, 1);
+}
+
+void ui_np_rating_changed(void)
+{
+    np_rating_refresh(g_np_curpath, g_np_curpath[0] != 0, 1);
+}
+
+static void rating_click_cb(lv_event_t *e)
+{
     int valid = np_control_click(e);
     if(lv_event_get_code(e) == LV_EVENT_CLICKED && !valid) return;
     lv_event_code_t code = lv_event_get_code(e);
     lv_indev_t *id = lv_indev_active();
     if(code == LV_EVENT_PRESSED) {
-        if(id) { lv_point_t p; lv_indev_get_point(id, &p); g_fav_px = p.x; g_fav_py = p.y; }
+        if(id) { lv_point_t p; lv_indev_get_point(id, &p); g_rating_px = p.x; g_rating_py = p.y; }
     } else if(code == LV_EVENT_CLICKED) {
         if(!g_np_have) return;
         if(id) {
             lv_point_t p; lv_indev_get_point(id, &p);
-            int dx = p.x - g_fav_px, dy = p.y - g_fav_py;
+            int dx = p.x - g_rating_px, dy = p.y - g_rating_py;
             if((dx<0?-dx:dx) > 18 || (dy<0?-dy:dy) > 18) return;   /* was a swipe (cst816t wobble tolerance) */
         }
-        if(!ui_set_favorite(!g_np_fav)) return;   /* refused while casting: no heart flip, no hold, no second toast */
-        fav_refresh(!g_np_fav, 1);      /* g_np_fav now holds the NEW (toggled) value */
-        /* hold this value for the current track until the player confirms via a2 */
-        g_favp_active = 1; g_favp_val = g_np_fav; g_favp_set = lv_tick_get();
-        snprintf(g_favp_path, sizeof g_favp_path, "%s", g_np_curpath);
-        ui_toast(g_np_fav ? "Added to Favourites" : "Removed from Favourites");
+        npmenu_rate_open();
     }
 }
 
@@ -3012,7 +3027,7 @@ static void receiver_view_tick(lv_timer_t *timer){
         if(active){
             ui_np_close_overlays(); ui_np_fsart_close();
             g_track_dur = 0; g_seek_on = g_seek_cand = g_scrubbing = 0;
-            g_seek_hold_until = 0; g_np_curpath[0] = 0; g_favp_active = 0;
+            g_seek_hold_until = 0; g_np_curpath[0] = 0; g_np_rating_path[0] = 0;
             if(screen_current() == SCR_WORKMODE) screen_show(SCR_NOWPLAYING);
         } else { g_art_force = 1; receiver_shared_sync(NULL, 0); return; }
     }
@@ -3365,20 +3380,24 @@ void ui_create(lv_obj_t *root)
      * wasn't a deliberate edge swipe (see ui_seek_commit/ui_seek_cancel, driven
      * by the main loop). So seek works everywhere except a bezel-edge flick. */
 
-    /* Favorites heart - upper-right, just outside the cover's right edge */
+    /* Rating star - replaces the favourites heart in the same theme-controlled slot. */
     btn_fav = lv_button_create(scr);
     lv_obj_remove_style_all(btn_fav);
     lv_obj_set_size(btn_fav, 44, 44);
     lv_obj_align(btn_fav, LV_ALIGN_TOP_MID, 118, 126);
     lv_obj_add_flag(btn_fav, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(btn_fav, fav_click_cb, LV_EVENT_PRESSED, NULL);
-    lv_obj_add_event_cb(btn_fav, fav_click_cb, LV_EVENT_PRESS_LOST, NULL);
-    ui_on(btn_fav, fav_click_cb, LV_EVENT_CLICKED, NULL, "ui.fav", UI_CORE);
+    lv_obj_set_flex_flow(btn_fav, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(btn_fav, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(btn_fav, 2, 0);
+    lv_obj_add_event_cb(btn_fav, rating_click_cb, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(btn_fav, rating_click_cb, LV_EVENT_PRESS_LOST, NULL);
+    ui_on(btn_fav, rating_click_cb, LV_EVENT_CLICKED, NULL, "ui.rating", UI_CORE);
+    rating_star = stars_create(btn_fav, 24, 1);
     fav_icon = lv_label_create(btn_fav);
-    lv_obj_set_style_text_font(fav_icon, TF(ICON_28), LV_PART_MAIN);
-    lv_obj_set_style_text_color(fav_icon, TC(TEXT_MUTED), LV_PART_MAIN);
-    lv_label_set_text(fav_icon, HEART_OUTLINE);
-    lv_obj_center(fav_icon);
+    lv_obj_set_style_text_font(fav_icon, TF(USER_16), LV_PART_MAIN);
+    lv_obj_set_style_text_color(fav_icon, accent, LV_PART_MAIN);
+    lv_label_set_text(fav_icon, "");
+    lv_obj_add_flag(fav_icon, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(btn_fav, LV_OBJ_FLAG_HIDDEN);   /* shown once a track loads */
 
     /* Audiobook sleep-timer moon - occupies the heart slot for books (heart is hidden for them). */
@@ -3661,8 +3680,8 @@ void ui_update(const track_state_t *st)
         if(theme_kit()->np_state) theme_kit()->np_state(0, 0);
         receiver_art_key receiver; receiver_art_get(&receiver);
         if(!receiver.session) art_request_clear();
-        g_np_curpath[0] = '\0'; g_favp_active = 0;   /* no track -> drop any optimistic-favourite hold */
-        fav_refresh(0, 0);
+        g_np_curpath[0] = '\0';
+        np_rating_refresh(NULL, 0, 1);
         if(btn_sleep) lv_obj_add_flag(btn_sleep, LV_OBJ_FLAG_HIDDEN);   /* no track -> hide the sleep moon too */
         ui_np_close_overlays();   /* no track -> dismiss any open sleep popover */
         g_track_dur = 0;
@@ -3710,18 +3729,10 @@ void ui_update(const track_state_t *st)
         if(pos_own_line) set_label_text_changed(album_pos, pos_text);
     }
     if(metadata_changed) indic_stack_fit(title, artist, album);
-    /* honour an optimistic-favourite hold so a1 position frames don't bounce the heart back */
     snprintf(g_np_curpath, sizeof g_np_curpath, "%s", st->path);
-    int fav_show = st->is_favorite;
-    if(g_favp_active){
-        if(strcmp(g_favp_path, st->path) != 0)          g_favp_active = 0;   /* different track -> drop hold */
-        else if(st->is_favorite == g_favp_val)          g_favp_active = 0;   /* player confirmed the value */
-        else if(lv_tick_elaps(g_favp_set) > 4000)       g_favp_active = 0;   /* no confirm in 4s -> give up */
-        else                                            fav_show = g_favp_val;
-    }
-    fav_refresh(fav_show, 1);
+    np_rating_refresh(st->path, 1, 0);
 
-    /* Audiobook transport: -15/+30 skips instead of track prev/next, and no shuffle or favourite
+    /* Audiobook transport: -15/+30 skips instead of track prev/next, and no shuffle or rating
      * (they make no sense for a book; the freed space is reserved for the sleep control later). */
     {
         int is_book = ui_view_is_book(st->path);
