@@ -121,6 +121,8 @@ const char *ed_lib_uuid(const ed_lib *l);
 /* The Disc path the Engine track id matched, or NULL (unmatched, ambiguous, or unknown id). */
 const char *ed_lib_disc_path(const ed_lib *l, int64_t track_id);
 void ed_lib_close(ed_lib *l);                                 /* NULL is fine; ends the read transaction */
+/* Reopen the already-validated library for a bounded playlist write. Repeats WAL/header/schema/uuid gates. */
+ed_result ed_engine_open_write(const ed_config *cfg, const char *expected_uuid, sqlite3 **out);
 
 /* "<mtime>|<size>|<COUNT(*)>:<MAX(ID)>": m.db's mtime and size (fmt_stat format) and the SONG fingerprint
  * ed_sync keeps. ED_NO_LIBRARY when m.db is absent. cap is at least 128. */

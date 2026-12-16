@@ -320,14 +320,16 @@ static int pick_has_song(long pid){
 }
 /* add the pending song or group; returns rows added (a group adds many, a song 0 or 1) */
 static int pick_add_to(long pid){
+    int n;
     if(g_pick_path[0]){
         int failed=0;
-        int n=g_pick_sub ? mdb_playlist_add_subtrack(pid, g_pick_path, g_pick_track, &failed)
-                         : mdb_playlist_add_song_ex(pid, g_pick_path, &failed);
-        return failed ? -1 : n;
-    }
-    if(g_pick_nids > 0) return mdb_playlist_add_ids(pid, g_pick_ids, g_pick_nids);
-    return mdb_playlist_add_group(pid, g_pick_col, g_pick_val);
+        n=g_pick_sub ? mdb_playlist_add_subtrack(pid, g_pick_path, g_pick_track, &failed)
+                     : mdb_playlist_add_song_ex(pid, g_pick_path, &failed);
+        if(failed) return -1;
+    } else if(g_pick_nids > 0) n = mdb_playlist_add_ids(pid, g_pick_ids, g_pick_nids);
+    else n = mdb_playlist_add_group(pid, g_pick_col, g_pick_val);
+    if(n > 0 && mdb_playlist_is_owned(pid) == 1) ratings_request_sync();
+    return n;
 }
 
 /* 1 (after a toast) when the pending song is an unidentified track of a CUE/ISO file */
@@ -407,8 +409,9 @@ static long g_new_pid;
 static const char *pick_new_save(const char *name){
     if(!name || !name[0]) return "Enter a name";
     if(pick_refuse_unsure()) return "Track unknown - try again";
-    g_new_pid=mdb_playlist_create(name);
+    g_new_pid=mdb_playlist_create_owned(name);
     if(g_new_pid<=0){ ui_toast("Couldn't create playlist - try again"); return "Try saving again"; }
+    ratings_request_sync();
     return NULL;
 }
 static void pick_newname_done(const char *name){

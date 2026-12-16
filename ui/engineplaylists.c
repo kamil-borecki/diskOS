@@ -134,7 +134,9 @@ void epl_hash_paths(const char *const *paths, size_t n, char out[EPL_HASH_LEN + 
 const char EPL_DISC_DDL[] =
     "CREATE TABLE IF NOT EXISTS DISKOS_ENGINE_PLAYLISTS("
     "ENGINE_UUID TEXT NOT NULL, ENGINE_LIST_ID INTEGER NOT NULL, PID INTEGER NOT NULL UNIQUE, "
-    "NAME TEXT NOT NULL, HASH TEXT NOT NULL, PRIMARY KEY(ENGINE_UUID, ENGINE_LIST_ID));";
+    "NAME TEXT NOT NULL, HASH TEXT NOT NULL, PRIMARY KEY(ENGINE_UUID, ENGINE_LIST_ID));"
+    "CREATE TABLE IF NOT EXISTS DISKOS_ENGINE_PLAYLIST_OWNED("
+    "PID INTEGER PRIMARY KEY, DELETED INTEGER NOT NULL DEFAULT 0);";
 
 #define STAMP_KEY "engine_playlists_stamp"
 
@@ -170,7 +172,9 @@ void epl_idents_free(epl_ident *v, size_t n){
 int epl_identity_load(sqlite3 *d, epl_ident **out, size_t *n){
     *out = NULL; *n = 0;
     sqlite3_stmt *st = prep(d, "identity_load",
-        "SELECT ENGINE_UUID, ENGINE_LIST_ID, PID, NAME, HASH FROM DISKOS_ENGINE_PLAYLISTS ORDER BY PID;");
+        "SELECT e.ENGINE_UUID,e.ENGINE_LIST_ID,e.PID,e.NAME,e.HASH,"
+        "EXISTS(SELECT 1 FROM DISKOS_ENGINE_PLAYLIST_OWNED o WHERE o.PID=e.PID) "
+        "FROM DISKOS_ENGINE_PLAYLISTS e ORDER BY e.PID;");
     if(!st) return 0;
     epl_ident *v = NULL; size_t cnt = 0, cap = 0;
     int rc;
@@ -184,6 +188,7 @@ int epl_identity_load(sqlite3 *d, epl_ident **out, size_t *n){
         epl_ident *e = &v[cnt];
         e->uuid = dup_col(st, 0); e->list_id = sqlite3_column_int64(st, 1); e->pid = (long)sqlite3_column_int64(st, 2);
         e->name = dup_col(st, 3); e->hash = dup_col(st, 4);
+        e->owned = sqlite3_column_int(st, 5) != 0;
         cnt++;
         if(!e->uuid || !e->name || !e->hash){ fprintf(stderr, "engineplaylists: identity_load: out of memory\n"); goto fail; }
     }
@@ -246,6 +251,37 @@ int epl_is_engine(sqlite3 *d, long pid){
     else fprintf(stderr, "engineplaylists: is_engine step: %s\n", sqlite3_errmsg(d));
     sqlite3_finalize(st);
     return r;
+}
+
+static int exists_pid(sqlite3 *d, const char *what, const char *sql, long pid){
+    sqlite3_stmt *st = prep(d, what, sql);
+    if(!st) return -1;
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)pid);
+    int rc = sqlite3_step(st), r = -1;
+    if(rc == SQLITE_ROW) r = sqlite3_column_int(st, 0) != 0;
+    else fprintf(stderr, "engineplaylists: %s step: %s\n", what, sqlite3_errmsg(d));
+    sqlite3_finalize(st);
+    return r;
+}
+int epl_is_owned(sqlite3 *d, long pid){
+    return exists_pid(d, "is_owned", "SELECT EXISTS(SELECT 1 FROM DISKOS_ENGINE_PLAYLIST_OWNED WHERE PID=?1);", pid);
+}
+int epl_is_readonly(sqlite3 *d, long pid){
+    return exists_pid(d, "is_readonly", "SELECT EXISTS(SELECT 1 FROM DISKOS_ENGINE_PLAYLISTS e WHERE e.PID=?1) "
+                      "AND NOT EXISTS(SELECT 1 FROM DISKOS_ENGINE_PLAYLIST_OWNED o WHERE o.PID=?1);", pid);
+}
+int epl_owned_mark(sqlite3 *d, long pid){
+    sqlite3_stmt *st = prep(d, "owned_mark", "INSERT OR IGNORE INTO DISKOS_ENGINE_PLAYLIST_OWNED(PID,DELETED) VALUES(?1,0);");
+    if(!st) return 0;
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)pid);
+    return run(d, st, "owned_mark");
+}
+int epl_owned_tombstone(sqlite3 *d, long pid){
+    sqlite3_stmt *st = prep(d, "owned_tombstone", "UPDATE DISKOS_ENGINE_PLAYLIST_OWNED SET DELETED=1 WHERE PID=?1;");
+    if(!st) return 0;
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)pid);
+    if(!run(d, st, "owned_tombstone")) return 0;
+    return sqlite3_changes(d) == 1;
 }
 
 long long epl_max_pid(sqlite3 *d, int *ok){
@@ -342,6 +378,7 @@ int epl_decide(const char *uuid, const epl_list *lists, size_t nl, const epl_ide
     size_t n = 0;
     /* 1. DELETEs: other library, or list gone. */
     for(size_t i = 0; i < ni; i++){
+        if(idents[i].owned) continue;   /* diskOS is authoritative for its own mirrors */
         int keep = 0;
         if(!strcmp(idents[i].uuid, uuid))
             for(size_t j = 0; j < nl; j++) if(lists[j].list_id == idents[i].list_id){ keep = 1; break; }
@@ -354,6 +391,7 @@ int epl_decide(const char *uuid, const epl_list *lists, size_t nl, const epl_ide
         const epl_ident *id = NULL;
         for(size_t i = 0; i < ni; i++)
             if(!strcmp(idents[i].uuid, uuid) && idents[i].list_id == lists[j].list_id){ id = &idents[i]; break; }
+        if(id && id->owned) continue;   /* outbound sync owns this Engine row */
         epl_kind k; long pid = 0;
         if(!id || !has_pid(pids, np, id->pid)) k = EPL_CREATE;
         else {
@@ -767,4 +805,224 @@ ed_result epl_prepare(const ed_config *cfg, epl_plan *out){
             (unsigned)r < sizeof names / sizeof names[0] ? names[r] : "?", ct.lists, ct.entries, ct.foreign, ct.unmatched,
             ct.ops[EPL_CREATE], ct.ops[EPL_REPLACE], ct.ops[EPL_RENAME], ct.ops[EPL_DELETE]);
     return r;
+}
+
+/* ---- diskOS-owned playlists -> Engine ---------------------------------
+ * The owner row is the durable outbox. An identity is allocated and committed to song.db before the Engine
+ * INSERT, using an explicit Engine list id. If the Engine transaction then fails, the same id is retried rather
+ * than creating a duplicate. After a successful Engine commit, NAME/HASH are advanced; failure there is harmless:
+ * the next pass compares the actual Engine row and only repeats the idempotent final stamp. */
+typedef struct { char *path; int64_t id; } owned_track;
+typedef struct {
+    long pid; int deleted, mapped, remap, changed, unresolved, finish;
+    int64_t list_id; char local[EPL_NAME_MAX+1], engine[EPL_NAME_MAX+1], hash[EPL_HASH_LEN+1];
+    char old_engine[EPL_NAME_MAX+1], old_hash[EPL_HASH_LEN+1];
+    int64_t *tracks; size_t ntracks, captracks;
+} owned_list;
+
+static int owned_track_cmp(const void *a, const void *b){ return strcmp(((const owned_track*)a)->path, ((const owned_track*)b)->path); }
+static int owned_track_key(const void *a, const void *b){ return strcmp((const char*)a, ((const owned_track*)b)->path); }
+static void owned_free(owned_list *v, size_t n){ if(v){ for(size_t i=0;i<n;i++) free(v[i].tracks); free(v); } }
+static void trackmap_free(owned_track *v, size_t n){ if(v){ for(size_t i=0;i<n;i++) free(v[i].path); free(v); } }
+
+static int owned_push_track(owned_list *o, int64_t id){
+    for(size_t i=0;i<o->ntracks;i++) if(o->tracks[i]==id) return 1; /* Engine forbids duplicate tracks in one list */
+    if(o->ntracks==o->captracks){ size_t c=o->captracks?o->captracks*2:16; int64_t *p=realloc(o->tracks,c*sizeof *p); if(!p)return 0; o->tracks=p;o->captracks=c; }
+    o->tracks[o->ntracks++]=id; return 1;
+}
+static void owned_hash(owned_list *o){
+    uint64_t h=0xcbf29ce484222325ULL;
+    for(const unsigned char *p=(const unsigned char*)o->engine;*p;p++){h^=*p;h*=0x100000001b3ULL;}
+    h^='\n';h*=0x100000001b3ULL;
+    for(size_t i=0;i<o->ntracks;i++) for(int b=0;b<8;b++){h^=(unsigned char)((uint64_t)o->tracks[i]>>(b*8));h*=0x100000001b3ULL;}
+    snprintf(o->hash,sizeof o->hash,"%016llx",(unsigned long long)h);
+}
+static int title_used(sqlite3 *eng, const owned_list *v, size_t done, int64_t self, const char *name){
+    sqlite3_stmt *st=NULL; int used=1;
+    if(sqlite3_prepare_v2(eng,"SELECT EXISTS(SELECT 1 FROM Playlist WHERE parentListId=0 AND title=?1 AND id<>?2);",-1,&st,NULL)==SQLITE_OK){
+        sqlite3_bind_text(st,1,name,-1,SQLITE_STATIC); sqlite3_bind_int64(st,2,self);
+        if(sqlite3_step(st)==SQLITE_ROW) used=sqlite3_column_int(st,0)!=0;
+        sqlite3_finalize(st);
+    }
+    for(size_t i=0;i<done&&!used;i++) if(v[i].list_id!=self&&!strcmp(v[i].engine,name)) used=1;
+    return used;
+}
+static void owned_engine_name(sqlite3 *eng, owned_list *v, size_t i){
+    snprintf(v[i].engine,sizeof v[i].engine,"%s",v[i].local);
+    /* Engine playlist titles use ';' as a structural separator in libdjinterop. Keep the local
+     * diskOS name untouched, but make the mirrored root title safe. */
+    for(char *p=v[i].engine;*p;p++) if(*p==';') *p='-';
+    if(!title_used(eng,v,i,v[i].mapped?v[i].list_id:-1,v[i].engine)) return;
+    char suffix[40]; snprintf(suffix,sizeof suffix," (diskOS %ld)",v[i].pid);
+    size_t sl=strlen(suffix); epl_utf8_cut(v[i].engine,EPL_NAME_MAX-sl);
+    strncat(v[i].engine,suffix,sizeof v[i].engine-strlen(v[i].engine)-1);
+}
+static int owned_actual_matches(sqlite3 *eng, const char *uuid, const owned_list *o){
+    sqlite3_stmt *st=NULL; int exists=0;
+    if(sqlite3_prepare_v2(eng,"SELECT title,parentListId FROM Playlist WHERE id=?1;",-1,&st,NULL)!=SQLITE_OK) return 0;
+    sqlite3_bind_int64(st,1,o->list_id);
+    if(sqlite3_step(st)==SQLITE_ROW){ const char *t=(const char*)sqlite3_column_text(st,0); exists=t&&!strcmp(t,o->engine)&&sqlite3_column_int64(st,1)==0; }
+    sqlite3_finalize(st); if(!exists)return 0;
+    typedef struct { epl_link link; int64_t track; char *uuid; } erow;
+    erow *r=NULL; size_t n=0,cap=0; int rc;
+    if(sqlite3_prepare_v2(eng,"SELECT id,IFNULL(nextEntityId,0),trackId,IFNULL(databaseUuid,'') FROM PlaylistEntity WHERE listId=?1 ORDER BY id;",-1,&st,NULL)!=SQLITE_OK)return 0;
+    sqlite3_bind_int64(st,1,o->list_id);
+    while((rc=sqlite3_step(st))==SQLITE_ROW){
+        if(n==cap){size_t c=cap?cap*2:16;erow*p=realloc(r,c*sizeof*p);if(!p){rc=SQLITE_NOMEM;break;}r=p;cap=c;}
+        r[n].link.id=sqlite3_column_int64(st,0);r[n].link.next=sqlite3_column_int64(st,1);r[n].track=sqlite3_column_int64(st,2);
+        const char *u=(const char*)sqlite3_column_text(st,3);r[n].uuid=strdup(u?u:"");if(!r[n].uuid){rc=SQLITE_NOMEM;break;}n++;
+    }
+    sqlite3_finalize(st); int same=rc==SQLITE_DONE&&n==o->ntracks;
+    int64_t *ord=n?malloc(n*sizeof*ord):NULL; if(n&&!ord)same=0;
+    if(same&&n){ epl_link *ln=malloc(n*sizeof*ln); if(!ln)same=0; else {for(size_t i=0;i<n;i++)ln[i]=r[i].link;if(!epl_chain_order(ln,n,ord))same=0;free(ln);} }
+    for(size_t k=0;same&&k<n;k++){
+        size_t lo=0,hi=n;
+        while(lo<hi){size_t m=lo+(hi-lo)/2;if(r[m].link.id<ord[k])lo=m+1;else hi=m;}
+        if(lo==n||r[lo].link.id!=ord[k]||r[lo].track!=o->tracks[k]||strcmp(r[lo].uuid,uuid))same=0;
+    }
+    for(size_t i=0;i<n;i++) free(r[i].uuid);
+    free(r);
+    free(ord);
+    return same;
+}
+
+static int owned_open_disc(const ed_config *cfg, sqlite3 **out){
+    *out=NULL; sqlite3 *d=NULL; int rc=sqlite3_open_v2(cfg->disc_db,&d,SQLITE_OPEN_READWRITE,NULL);
+    if(rc==SQLITE_OK){sqlite3_busy_timeout(d,1000);rc=sqlite3_exec(d,ED_DISC_DDL,0,0,0);if(rc==SQLITE_OK)rc=sqlite3_exec(d,EPL_DISC_DDL,0,0,0);}
+    if(rc!=SQLITE_OK){sqlite3_close(d);return 0;}*out=d;return 1;
+}
+static int owned_map_commit(const ed_config *cfg,const char *uuid,owned_list *v,size_t n){
+    sqlite3*d=NULL;if(!owned_open_disc(cfg,&d))return 0;
+    int ok=sqlite3_exec(d,"BEGIN IMMEDIATE;",0,0,0)==SQLITE_OK;
+    for(size_t i=0;ok&&i<n;i++)if(v[i].remap){
+        ok=epl_identity_drop_pid(d,v[i].pid)&&epl_identity_put(d,uuid,v[i].list_id,v[i].pid,v[i].engine,"");
+    }
+    if(ok)ok=sqlite3_exec(d,"COMMIT;",0,0,0)==SQLITE_OK;
+    if(!ok&&!sqlite3_get_autocommit(d)) sqlite3_exec(d,"ROLLBACK;",0,0,0);
+    sqlite3_close(d);
+    return ok;
+}
+static int owned_finish_commit(const ed_config *cfg,owned_list *v,size_t n){
+    sqlite3*d=NULL;if(!owned_open_disc(cfg,&d))return 0;
+    int ok=sqlite3_exec(d,"BEGIN IMMEDIATE;",0,0,0)==SQLITE_OK;
+    for(size_t i=0;ok&&i<n;i++){
+        if(v[i].deleted){
+            ok=epl_identity_drop_pid(d,v[i].pid);
+            sqlite3_stmt*st=NULL;if(ok&&sqlite3_prepare_v2(d,"DELETE FROM DISKOS_ENGINE_PLAYLIST_OWNED WHERE PID=?1;",-1,&st,NULL)==SQLITE_OK){sqlite3_bind_int64(st,1,v[i].pid);ok=sqlite3_step(st)==SQLITE_DONE;sqlite3_finalize(st);}else if(ok)ok=0;
+        }else if(v[i].finish && !v[i].unresolved) ok=epl_identity_update(d,v[i].pid,v[i].engine,v[i].hash);
+    }
+    if(ok)ok=sqlite3_exec(d,"COMMIT;",0,0,0)==SQLITE_OK;
+    if(!ok&&!sqlite3_get_autocommit(d)) sqlite3_exec(d,"ROLLBACK;",0,0,0);
+    sqlite3_close(d);
+    return ok;
+}
+static int engine_exec_owned(sqlite3 *eng,const char *uuid,const owned_list *o){
+    sqlite3_stmt *st=NULL;
+    if(o->deleted){
+        if(sqlite3_prepare_v2(eng,"DELETE FROM PlaylistEntity WHERE listId=?1;",-1,&st,NULL)!=SQLITE_OK)return 0;
+        sqlite3_bind_int64(st,1,o->list_id);int ok=sqlite3_step(st)==SQLITE_DONE;sqlite3_finalize(st);if(!ok)return 0;
+        if(sqlite3_prepare_v2(eng,"DELETE FROM Playlist WHERE id=?1;",-1,&st,NULL)!=SQLITE_OK)return 0;
+        sqlite3_bind_int64(st,1,o->list_id);ok=sqlite3_step(st)==SQLITE_DONE;sqlite3_finalize(st);return ok;
+    }
+    int exists=0;
+    if(sqlite3_prepare_v2(eng,"SELECT EXISTS(SELECT 1 FROM Playlist WHERE id=?1);",-1,&st,NULL)!=SQLITE_OK)return 0;
+    sqlite3_bind_int64(st,1,o->list_id);if(sqlite3_step(st)==SQLITE_ROW)exists=sqlite3_column_int(st,0);sqlite3_finalize(st);
+    const char *sql=exists?"UPDATE Playlist SET title=?2,isPersisted=1,lastEditTime=strftime('%s','now'),isExplicitlyExported=1 WHERE id=?1;"
+                           :"INSERT INTO Playlist(id,title,parentListId,isPersisted,nextListId,lastEditTime,isExplicitlyExported) VALUES(?1,?2,0,1,0,strftime('%s','now'),1);";
+    if(sqlite3_prepare_v2(eng,sql,-1,&st,NULL)!=SQLITE_OK)return 0;
+    sqlite3_bind_int64(st,1,o->list_id);
+    sqlite3_bind_text(st,2,o->engine,-1,SQLITE_STATIC);
+    int ok=sqlite3_step(st)==SQLITE_DONE;sqlite3_finalize(st);if(!ok)return 0;
+    if(sqlite3_prepare_v2(eng,"DELETE FROM PlaylistEntity WHERE listId=?1;",-1,&st,NULL)!=SQLITE_OK)return 0;
+    sqlite3_bind_int64(st,1,o->list_id);ok=sqlite3_step(st)==SQLITE_DONE;sqlite3_finalize(st);if(!ok)return 0;
+    for(size_t i=0;i<o->ntracks;i++){
+        if(sqlite3_prepare_v2(eng,"INSERT INTO PlaylistEntity(listId,trackId,databaseUuid,nextEntityId,membershipReference) VALUES(?1,?2,?3,0,0);",-1,&st,NULL)!=SQLITE_OK)return 0;
+        sqlite3_bind_int64(st,1,o->list_id);sqlite3_bind_int64(st,2,o->tracks[i]);sqlite3_bind_text(st,3,uuid,-1,SQLITE_STATIC);
+        ok=sqlite3_step(st)==SQLITE_DONE;sqlite3_finalize(st);if(!ok)return 0;int64_t eid=sqlite3_last_insert_rowid(eng);
+        if(sqlite3_prepare_v2(eng,"UPDATE PlaylistEntity SET nextEntityId=?2 WHERE listId=?1 AND nextEntityId=0 AND id<>?2;",-1,&st,NULL)!=SQLITE_OK)return 0;
+        sqlite3_bind_int64(st,1,o->list_id);sqlite3_bind_int64(st,2,eid);ok=sqlite3_step(st)==SQLITE_DONE;sqlite3_finalize(st);if(!ok)return 0;
+    }
+    return 1;
+}
+
+ed_result epl_owned_sync(const ed_config *cfg){
+    if(!cfg||!cfg->disc_db||!cfg->card_root)return ED_ERROR;
+    ed_lib *lib=NULL; ed_result res=ed_lib_open(cfg,&lib); if(res!=ED_OK)return res;
+    sqlite3 *disc=ed_lib_disc(lib),*eng=ed_lib_engine(lib);
+    char uuid[128];
+    if(snprintf(uuid,sizeof uuid,"%s",ed_lib_uuid(lib))<0 || strlen(uuid)>=sizeof uuid-1){ed_lib_close(lib);return ED_ERROR;}
+    if(sqlite3_exec(disc,EPL_DISC_DDL,0,0,0)!=SQLITE_OK){ed_lib_close(lib);return ED_ERROR;}
+    {
+        static const char *const pcols[] = {"id","title","parentListId","isPersisted","nextListId","lastEditTime","isExplicitlyExported"};
+        static const char *const ecols[] = {"id","listId","trackId","databaseUuid","nextEntityId","membershipReference"};
+        const char *missing=NULL; int gate_rc=SQLITE_OK;
+        int have=ed_has_cols(eng,"PRAGMA table_info(Playlist);",pcols,7,&missing,&gate_rc);
+        if(have<=0){if(have==0)fprintf(stderr,"engineplaylists: outbound refused: Playlist has no %s column\n",missing);ed_lib_close(lib);return have==0?ED_UNSUPPORTED:ED_ERROR;}
+        have=ed_has_cols(eng,"PRAGMA table_info(PlaylistEntity);",ecols,6,&missing,&gate_rc);
+        if(have<=0){if(have==0)fprintf(stderr,"engineplaylists: outbound refused: PlaylistEntity has no %s column\n",missing);ed_lib_close(lib);return have==0?ED_UNSUPPORTED:ED_ERROR;}
+    }
+    owned_list *v=NULL;size_t n=0,cap=0;sqlite3_stmt*st=NULL;int rc;
+    const char*q="SELECT o.PID,o.DELETED,IFNULL(e.ENGINE_LIST_ID,0),IFNULL(e.ENGINE_UUID,''),IFNULL(p.NAME,''),"
+                 "IFNULL(e.NAME,''),IFNULL(e.HASH,'') "
+                 "FROM DISKOS_ENGINE_PLAYLIST_OWNED o LEFT JOIN DISKOS_ENGINE_PLAYLISTS e ON e.PID=o.PID "
+                 "LEFT JOIN PLAYLIST_INFO p ON p.ID=o.PID ORDER BY o.PID;";
+    if(sqlite3_prepare_v2(disc,q,-1,&st,NULL)!=SQLITE_OK){ed_lib_close(lib);return ED_ERROR;}
+    while((rc=sqlite3_step(st))==SQLITE_ROW){
+        if(n==cap){size_t c=cap?cap*2:8;owned_list*p=realloc(v,c*sizeof*p);if(!p){rc=SQLITE_NOMEM;break;}v=p;cap=c;}
+        memset(&v[n],0,sizeof v[n]);v[n].pid=(long)sqlite3_column_int64(st,0);v[n].deleted=sqlite3_column_int(st,1)!=0;v[n].list_id=sqlite3_column_int64(st,2);
+        const char*iu=(const char*)sqlite3_column_text(st,3),*nm=(const char*)sqlite3_column_text(st,4);
+        v[n].mapped=v[n].list_id>0&&iu&&!strcmp(iu,uuid);v[n].remap=!v[n].mapped;
+        snprintf(v[n].local,sizeof v[n].local,"%s",nm?nm:"");
+        snprintf(v[n].old_engine,sizeof v[n].old_engine,"%s",sqlite3_column_text(st,5)?(const char*)sqlite3_column_text(st,5):"");
+        snprintf(v[n].old_hash,sizeof v[n].old_hash,"%s",sqlite3_column_text(st,6)?(const char*)sqlite3_column_text(st,6):"");
+        if(!v[n].deleted&&!v[n].local[0]){rc=SQLITE_CORRUPT;break;}n++;
+    }
+    sqlite3_finalize(st);st=NULL;if(rc!=SQLITE_DONE){owned_free(v,n);ed_lib_close(lib);return rc==SQLITE_BUSY?ED_BUSY:ED_ERROR;}
+    if(!n){owned_free(v,n);ed_lib_close(lib);return ED_UNCHANGED;}
+    /* Reverse the ratings match: Disc path -> existing Engine Track id. */
+    owned_track *tm=NULL;size_t nt=0,ct=0;
+    if(sqlite3_prepare_v2(eng,"SELECT id FROM Track;",-1,&st,NULL)!=SQLITE_OK){owned_free(v,n);ed_lib_close(lib);return ED_ERROR;}
+    while((rc=sqlite3_step(st))==SQLITE_ROW){const char*p=ed_lib_disc_path(lib,sqlite3_column_int64(st,0));if(!p)continue;
+        if(nt==ct){size_t c=ct?ct*2:256;owned_track*x=realloc(tm,c*sizeof*x);if(!x){rc=SQLITE_NOMEM;break;}tm=x;ct=c;}
+        tm[nt].path=strdup(p);tm[nt].id=sqlite3_column_int64(st,0);if(!tm[nt].path){rc=SQLITE_NOMEM;break;}nt++;}
+    sqlite3_finalize(st);st=NULL;if(rc!=SQLITE_DONE){trackmap_free(tm,nt);owned_free(v,n);ed_lib_close(lib);return ED_ERROR;}qsort(tm,nt,sizeof*tm,owned_track_cmp);
+    int64_t next_id=0;if(sqlite3_prepare_v2(eng,"SELECT COALESCE(MAX(id),0) FROM Playlist;",-1,&st,NULL)==SQLITE_OK){if(sqlite3_step(st)==SQLITE_ROW)next_id=sqlite3_column_int64(st,0);sqlite3_finalize(st);st=NULL;}else{trackmap_free(tm,nt);owned_free(v,n);ed_lib_close(lib);return ED_ERROR;}
+    /* A previous pass may have committed the outbox mapping and then lost power before the Engine
+     * transaction. Reserve those ids too, even though they are not in Playlist yet. */
+    for(size_t i=0;i<n;i++) if(v[i].mapped && v[i].list_id>next_id) next_id=v[i].list_id;
+    for(size_t i=0;i<n;i++){
+        if(v[i].remap)v[i].list_id=++next_id;
+        if(v[i].deleted){v[i].changed=v[i].mapped;v[i].finish=1;continue;}
+        owned_engine_name(eng,v,i);
+        if(sqlite3_prepare_v2(disc,"SELECT PATH FROM CUSTOM_PLAYLIST WHERE PLAYLIST_ID=?1 ORDER BY ID;",-1,&st,NULL)!=SQLITE_OK){res=ED_ERROR;goto owned_done;}
+        sqlite3_bind_int64(st,1,v[i].pid);
+        while((rc=sqlite3_step(st))==SQLITE_ROW){const char*p=(const char*)sqlite3_column_text(st,0);owned_track*m=p?bsearch(p,tm,nt,sizeof*tm,owned_track_key):NULL;
+            if(!m)v[i].unresolved=1;else if(!owned_push_track(&v[i],m->id)){rc=SQLITE_NOMEM;break;}}
+        sqlite3_finalize(st);st=NULL;if(rc!=SQLITE_DONE){res=ED_ERROR;goto owned_done;}owned_hash(&v[i]);
+        v[i].changed=v[i].remap||!owned_actual_matches(eng,uuid,&v[i]);
+        v[i].finish=!v[i].unresolved&&
+                    (strcmp(v[i].old_engine,v[i].engine)||strcmp(v[i].old_hash,v[i].hash));
+    }
+    trackmap_free(tm,nt);tm=NULL;ed_lib_close(lib);lib=NULL;disc=NULL;eng=NULL;
+    int maps=0,writes=0,finishes=0;
+    for(size_t i=0;i<n;i++){maps+=v[i].remap;writes+=v[i].changed;finishes+=v[i].finish;}
+    if(maps&&!owned_map_commit(cfg,uuid,v,n)){res=ED_BUSY;goto owned_done;}
+    if(writes){
+        if(cfg->abort_fn&&cfg->abort_fn(cfg->abort_ctx)){res=ED_ABORTED;goto owned_done;}
+        if((res=ed_backup_ensure(cfg->card_root,uuid,cfg->abort_fn,cfg->abort_ctx))!=ED_OK)goto owned_done;
+        if((res=ed_engine_open_write(cfg,uuid,&eng))!=ED_OK)goto owned_done;
+        if(sqlite3_exec(eng,"BEGIN IMMEDIATE;",0,0,0)!=SQLITE_OK){res=ED_BUSY;goto owned_done;}
+        int ok=1;for(size_t i=0;ok&&i<n;i++)if(v[i].changed)ok=engine_exec_owned(eng,uuid,&v[i]);
+        if(cfg->abort_fn&&cfg->abort_fn(cfg->abort_ctx))ok=0;
+        if(ok)ok=sqlite3_exec(eng,"COMMIT;",0,0,0)==SQLITE_OK;
+        if(!ok){if(!sqlite3_get_autocommit(eng))sqlite3_exec(eng,"ROLLBACK;",0,0,0);res=ED_ERROR;goto owned_done;}
+        sqlite3_close(eng);eng=NULL;
+    }
+    if(finishes&&!owned_finish_commit(cfg,v,n)){res=ED_BUSY;goto owned_done;}
+    res=writes?ED_OK:ED_UNCHANGED;
+owned_done:
+    if(st)sqlite3_finalize(st);
+    if(eng && (!lib || eng!=ed_lib_engine(lib)))sqlite3_close(eng);
+    trackmap_free(tm,nt);ed_lib_close(lib);owned_free(v,n);
+    fprintf(stderr,"engineplaylists: outbound %d (%zu owned)\n",res,n);return res;
 }

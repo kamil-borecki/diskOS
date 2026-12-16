@@ -2531,6 +2531,14 @@ long mdb_playlist_create(const char *name){
     if(owns_txn && !sqlite3_get_autocommit(d)) sqlite3_exec(d, "ROLLBACK;", 0, 0, 0);
     return 0;
 }
+long mdb_playlist_create_owned(const char *name){
+    sqlite3 *d = db(); if(!d) return 0;
+    if(!sqlite3_get_autocommit(d) || sqlite3_exec(d, "BEGIN IMMEDIATE;", 0, 0, 0) != SQLITE_OK) return 0;
+    long pid = mdb_playlist_create(name);
+    if(pid > 0 && epl_owned_mark(d, pid) && sqlite3_exec(d, "COMMIT;", 0, 0, 0) == SQLITE_OK) return pid;
+    if(!sqlite3_get_autocommit(d)) sqlite3_exec(d, "ROLLBACK;", 0, 0, 0);
+    return 0;
+}
 /* Copy a song (by path, from the SONG table) into a playlist. 1 on success. */
 /* Add one SONG-resident path to a custom playlist. Returns 1 if a row was actually inserted,
  * 0 otherwise. `hard_err` (optional) distinguishes a real DB failure (prepare/step error) from a
@@ -3112,6 +3120,9 @@ int mdb_playlist_delete(long pid){
      * Every step's rc is checked: a failed BEGIN aborts; any DELETE failure or a failed
      * COMMIT (e.g. SQLITE_BUSY) rolls back and reports failure - so the transaction can
      * never be left open on the shared g_db connection. */
+    int owned = epl_is_owned(d, pid);
+    int mapped = owned == 1 ? epl_is_engine(d, pid) : 0;
+    if(owned < 0 || mapped < 0) return 0;
     if(sqlite3_exec(d, "BEGIN;", 0, 0, 0) != SQLITE_OK) return 0;
     sqlite3_stmt *st;
     int memb_ok = 0, info_ok = 0, changed = 0;
@@ -3132,7 +3143,16 @@ int mdb_playlist_delete(long pid){
         char fq[80]; snprintf(fq, sizeof fq, "DELETE FROM DISKOS_PL_SYNCED WHERE PID=%ld;", pid);
         sqlite3_exec(d, fq, 0, 0, 0);
     }
-    if(memb_ok && info_ok && !epl_identity_drop_pid(d, pid)){   /* and the Engine identity (checked) */
+    if(memb_ok && info_ok && owned == 1){
+        /* Keep a mapped owner as a tombstone until the worker has deleted its Engine row. A playlist deleted
+         * before its first successful push has nothing remote to remove, so its owner row can go now. */
+        if(mapped == 1){ if(!epl_owned_tombstone(d, pid)) info_ok = 0; }
+        else {
+            sqlite3_stmt *od = NULL;
+            if(sqlite3_prepare_v2(d, "DELETE FROM DISKOS_ENGINE_PLAYLIST_OWNED WHERE PID=?1;", -1, &od, NULL) != SQLITE_OK) info_ok = 0;
+            else { sqlite3_bind_int64(od, 1, pid); if(sqlite3_step(od) != SQLITE_DONE) info_ok = 0; sqlite3_finalize(od); }
+        }
+    } else if(memb_ok && info_ok && !epl_identity_drop_pid(d, pid)){   /* imported/local identity */
         fprintf(stderr, "engineplaylists: delete: identity drop failed for pid %ld\n", pid);
         info_ok = 0;
     }
@@ -3147,7 +3167,11 @@ int mdb_playlist_delete(long pid){
  * mid-transaction. */
 int mdb_playlist_is_engine(long pid){
     sqlite3 *d = db(); if(!d) return -1;
-    return epl_is_engine(d, pid);
+    return epl_is_readonly(d, pid);
+}
+int mdb_playlist_is_owned(long pid){
+    sqlite3 *d = db(); if(!d) return -1;
+    return epl_is_owned(d, pid);
 }
 /* The Engine-playlist write must start its own transaction on an idle connection. */
 static int epl_txn_begin(sqlite3 *d, const char *what){
@@ -3792,7 +3816,8 @@ static int playlists_list(char names[][MDB_STR], long *ids, int *counts, unsigne
     sqlite3 *d = db(); if(!d) return 0;
     sqlite3_stmt *st;
     const char *q = counts
-        ? "SELECT p.NAME,p.ID,COUNT(m.PLAYLIST_ID),EXISTS(SELECT 1 FROM DISKOS_ENGINE_PLAYLISTS e WHERE e.PID=p.ID) "
+        ? "SELECT p.NAME,p.ID,COUNT(m.PLAYLIST_ID),(EXISTS(SELECT 1 FROM DISKOS_ENGINE_PLAYLISTS e WHERE e.PID=p.ID) "
+          "OR EXISTS(SELECT 1 FROM DISKOS_ENGINE_PLAYLIST_OWNED o WHERE o.PID=p.ID)) "
           "FROM PLAYLIST_INFO p LEFT JOIN CUSTOM_PLAYLIST m ON m.PLAYLIST_ID=p.ID "
           "WHERE p.NAME<>? GROUP BY p.ID ORDER BY p.ADD_TIME,p.ID;"
         : exclude_engine

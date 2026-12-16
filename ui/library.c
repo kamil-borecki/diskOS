@@ -17,6 +17,7 @@
 #include <ctype.h>
 #include "config.h"
 #include "i18n.h"
+#include "ratings.h"
 
 enum { VIEW_MENU, VIEW_SONGS, VIEW_ALBUMS, VIEW_ARTISTS, VIEW_PLAYLISTS, VIEW_FAVS, VIEW_GENRES, VIEW_GROUP, VIEW_MOSTPLAYED, VIEW_RECENT, VIEW_HISTORY, VIEW_COUNT };
 #define CAT_FOLDERS 1000   /* menu sentinel: opens the folder browser (a screen, not a library view) */
@@ -281,10 +282,11 @@ static void playlist_cb(lv_event_t *e){
 }
 static const char *pl_new_save(const char *name){
     if(!name || !name[0]) return "Enter a name";
-    if(mdb_playlist_create(name)<=0){
+    if(mdb_playlist_create_owned(name)<=0){
         ui_toast("Couldn't create playlist - try again");
         return "Try saving again";
     }
+    ratings_request_sync();
     return NULL;
 }
 static void pl_new_done(const char *name){   /* persistence succeeded before closing the keyboard */
@@ -940,7 +942,7 @@ static void library_reload_read(void){
             if(g_plengine_only && !g_plengine[i]) continue;
             if(g_plsearch[0] && !strcasestr(g_plnames[i], g_plsearch)) continue;
             if(out != i){
-                snprintf(g_plnames[out], MDB_STR, "%s", g_plnames[i]);
+                memmove(g_plnames[out], g_plnames[i], MDB_STR);
                 g_plids[out] = g_plids[i]; g_plcounts[out] = g_plcounts[i]; g_plengine[out] = g_plengine[i];
             }
             out++;

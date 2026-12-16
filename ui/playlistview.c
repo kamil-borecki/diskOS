@@ -7,6 +7,7 @@
 #include "theme.h"
 #include "theme_kit.h"
 #include "musicdb.h"
+#include "ratings.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -61,6 +62,7 @@ static void plv_remove_cb(lv_event_t *e){
     int i=row_slot_index(lv_event_get_user_data(e));
     if(i<0) return;
     if(mdb_playlist_remove_occurrence(g_pid,g_songs[i].occurrence)){
+        if(mdb_playlist_is_owned(g_pid) == 1) ratings_request_sync();
         ui_toast("Removed from playlist"); plv_reload(); library_refresh();
     } else ui_toast("Couldn't remove song - try again");
 }
@@ -179,8 +181,10 @@ static void shuffle_cb(lv_event_t *e){
 static void del_yes_cb(lv_event_t *e){
     if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
     close_pop(&g_dialog);
+    int owned = mdb_playlist_is_owned(g_pid) == 1;
     int ok = mdb_playlist_delete(g_pid);
     if(ok){
+        if(owned) ratings_request_sync();
         ui_toast("Playlist deleted");
         screen_back();                        /* back to the Playlists list */
         library_refresh();                    /* rebuild it so the deleted playlist is gone */
@@ -254,6 +258,7 @@ static void rename_done(const char *name){
     if(!name || !name[0]) return;
     if(strlen(name) >= sizeof g_name){ ui_toast("Name too long"); return; }
     if(mdb_playlist_rename(g_pid, name)){
+        if(mdb_playlist_is_owned(g_pid) == 1) ratings_request_sync();
         snprintf(g_name, sizeof g_name, "%s", name);
         theme_title_text(g_title_lbl, g_name);
         library_refresh();   /* rebuild the Playlists list so its row shows the new name (delete already does this) */

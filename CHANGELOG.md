@@ -28,14 +28,18 @@ Entries follow the Keep a Changelog format, with Added, Changed, and Fixed categ
 - Engine DJ synchronization shows a small, touch-through activity pill while ratings, tempo,
   keys or playlists are being synchronized. Fast no-change checks finish without flashing it.
 - Engine DJ playlists: the playlists of the Engine library on the card (`Engine Library/Database2/m.db`)
-  appear in Library > Playlists, ordered by when each was added (after your own at first, in Engine's order, then later additions), and follow Engine at start-up, when the Disc wakes, when the card
+  appear in Library > Playlists, with name search, an All/Engine filter and an `ENGINE OS` marker. They are ordered by when each was added (after your own at first, in Engine's order, then later additions), and follow Engine at start-up, when the Disc wakes, when the card
   returns, at the end of a scan and after a rating is set ("Engine playlists updated"). Folders are flattened
   into names (`Folder / Playlist`); a name that clashes gets ` (2)` or ` (Engine)`. They are
   read-only on the Disc: the menu offers Export to SD only, holding a song shows a toast, and Add to
-  Playlist does not list them. Only tracks on this card that the Disc has scanned are included, entries
+  Playlist does not list them. Playlists created in diskOS are editable and are mirrored back to Engine;
+  renames, ordered membership changes and deletion follow there after the same one-time Engine backup used
+  by ratings. Only tracks on this card that Engine and the Disc both know are included, entries
   from another Engine library are skipped, smart lists are not read, a Disc-side edit is replaced at
-  the list's next Engine change, and Engine is only read. Nothing is applied while beaming or scanning, and an interrupted update can leave a list partly filled until the next one.
+  the list's next Engine change, and an interrupted update can leave an imported list partly filled until the next one.
   See [A tour of diskOS](docs/TOUR.md#engine-dj-playlists).
+- Now Playing has an Add to Playlist button directly above the rating star; it opens the same destination
+  picker used elsewhere and can create a new Engine-mirrored diskOS playlist.
 
 ### Changed
 

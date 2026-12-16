@@ -1097,6 +1097,37 @@ ed_result ed_lib_open(const ed_config *cfg, ed_lib **out){
     return ED_OK;
 }
 
+ed_result ed_engine_open_write(const ed_config *cfg, const char *expected_uuid, sqlite3 **out){
+    if(!out) return ED_ERROR;
+    *out = NULL;
+    if(!cfg || !cfg->card_root || !expected_uuid || !expected_uuid[0]) return ED_ERROR;
+    char dbp[ED_PATH_MAX], walp[ED_PATH_MAX];
+    if(snprintf(dbp, sizeof dbp, "%s/" ED_DB_DIR "/m.db", cfg->card_root) >= (int)sizeof dbp ||
+       snprintf(walp, sizeof walp, "%s-wal", dbp) >= (int)sizeof walp) return ED_ERROR;
+    struct stat fs;
+    if(stat(dbp, &fs) != 0) return (errno == ENOENT || errno == ENOTDIR) ? ED_NO_LIBRARY : ED_ERROR;
+    ed_result r = engine_precheck(dbp, walp);
+    if(r != ED_OK) return r;
+    sqlite3 *d = NULL;
+    int rc = sqlite3_open_v2(dbp, &d, SQLITE_OPEN_READWRITE, NULL);
+    if(rc != SQLITE_OK){ r = sq_fail(d, rc, "open Engine library for playlist write"); sqlite3_close(d); return r; }
+    sqlite3_busy_timeout(d, ED_BUSY_MS);
+    char uuid[ED_UUID_MAX];
+    if((r = engine_gate(d, uuid, sizeof uuid)) != ED_OK){ sqlite3_close(d); return r; }
+    if(strcmp(uuid, expected_uuid)){
+        fprintf(stderr, "enginedb: playlist write refused: Engine library changed\n");
+        sqlite3_close(d); return ED_BUSY;
+    }
+    if(stat(walp, &fs) == 0){
+        fprintf(stderr, "enginedb: playlist write refused: %s appeared after opening\n", walp);
+        sqlite3_close(d); return ED_UNSUPPORTED;
+    }
+    if(errno != ENOENT){ sqlite3_close(d); return ED_ERROR; }
+    sqlite3_exec(d, "PRAGMA foreign_keys=ON;", 0, 0, 0);
+    *out = d;
+    return ED_OK;
+}
+
 sqlite3 *ed_lib_engine(const ed_lib *l){ return l ? l->p.eng : NULL; }
 sqlite3 *ed_lib_disc(const ed_lib *l){ return l ? l->p.disc : NULL; }
 const char *ed_lib_uuid(const ed_lib *l){ return l ? l->uuid : NULL; }

@@ -39,7 +39,7 @@ void epl_hash_paths(const char *const *paths, size_t n, char out[EPL_HASH_LEN + 
 /* ---- identity table (song.db) ---- */
 extern const char EPL_DISC_DDL[];
 
-typedef struct { char *uuid; int64_t list_id; long pid; char *name; char *hash; } epl_ident;
+typedef struct { char *uuid; int64_t list_id; long pid; char *name; char *hash; int owned; } epl_ident;
 
 /* *out is malloc'd (NULL for an empty table); free with epl_idents_free. Returns 1 ok, 0 error. */
 int epl_identity_load(sqlite3 *d, epl_ident **out, size_t *n);
@@ -52,6 +52,10 @@ int epl_identity_drop(sqlite3 *d, const char *uuid, int64_t list_id);
 int epl_identity_drop_pid(sqlite3 *d, long pid);
 /* 1, 0, or -1 on error. */
 int epl_is_engine(sqlite3 *d, long pid);
+int epl_is_owned(sqlite3 *d, long pid);
+int epl_is_readonly(sqlite3 *d, long pid);   /* imported Engine playlist, excluding diskOS-owned mirrors */
+int epl_owned_mark(sqlite3 *d, long pid);
+int epl_owned_tombstone(sqlite3 *d, long pid); /* retain mapping until Engine delete succeeds */
 /* Highest identity PID (0 when none); *ok is 1 on success, 0 on error. */
 long long epl_max_pid(sqlite3 *d, int *ok);
 
@@ -85,6 +89,8 @@ int epl_decide(const char *uuid, const epl_list *lists, size_t nl, const epl_ide
  * ops it stores the stamp itself and returns ED_OK with an empty plan; with ops it puts the stamp in
  * out->stamp for the apply to store. out is zeroed first; free it with epl_plan_free. Engine is only read. */
 ed_result epl_prepare(const ed_config *cfg, epl_plan *out);
+/* Push diskOS-owned playlist state to Engine. Imported Engine playlists remain read-only. */
+ed_result epl_owned_sync(const ed_config *cfg);
 
 /* ---- apply gate (pure) ---- */
 typedef enum { EPL_GO, EPL_SKIP_OP, EPL_ABANDON } epl_gate;

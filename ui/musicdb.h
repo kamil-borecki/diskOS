@@ -231,6 +231,7 @@ int  mdb_playlists_counted(char names[][MDB_STR], long *ids, int *counts, int ca
 int  mdb_playlists_meta(char names[][MDB_STR], long *ids, int *counts, unsigned char *engine, int cap); /* + Engine OS origin */
 /* custom playlists: create returns id (>0) or 0; add copies a SONG row by path */
 long mdb_playlist_create(const char *name);
+long mdb_playlist_create_owned(const char *name); /* user-created: mirrored to Engine OS */
 int  mdb_playlist_add_song(long pid, const char *path);
 int  mdb_playlist_add_song_ex(long pid, const char *path, int *hard_err);   /* *hard_err=1 only on a real DB failure */
 int  mdb_playlist_remove_at(long pid, int position);   /* remove the song at 1-based display ordinal; 1 if deleted */
@@ -245,6 +246,7 @@ int  mdb_playlist_has_song(long pid, const char *path);
 int  mdb_playlist_rename(long pid, const char *name);
 int  mdb_playlist_delete(long pid);
 int  mdb_playlist_is_engine(long pid);   /* 1 = imported Engine playlist, 0 = not, -1 = error */
+int  mdb_playlist_is_owned(long pid);    /* 1 = diskOS-created Engine mirror */
 long mdb_engine_playlist_create(const char *uuid, long long list_id, const char *name);   /* playlist + identity (HASH "") in one transaction; pid or 0 */
 int  mdb_engine_playlist_clear(long pid, const char *name);   /* remove members, rename if needed, HASH ""; 1 ok, 0 not Engine/failed */
 int  mdb_engine_playlist_add_paths(long pid, const char *const *paths, int n);   /* fill an Engine playlist, in order, one savepoint, no duplicate check (empty list, unique paths); count added, -1 not Engine/failed */

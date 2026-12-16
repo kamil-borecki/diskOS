@@ -282,7 +282,7 @@ static epl_list mklist(int64_t id, char *name, char **paths, size_t np){
     return l;
 }
 static epl_ident mkident(char *uuid, int64_t id, long pid, char *name, char *hash){
-    epl_ident i = {uuid, id, pid, name, hash};
+    epl_ident i = {uuid, id, pid, name, hash, 0};
     return i;
 }
 
@@ -396,6 +396,22 @@ static void c_decide_never_foreign_pid(void){
     epl_plan_free(&pl);
     /* even when the Engine side vanished entirely */
     CHECK(epl_decide("u", NULL, 0, &id, 1, pids, 2, &pl) == 1 && pl.nops == 1 && pl.ops[0].pid == 12, "only own pid");
+    epl_plan_free(&pl);
+    CASE_DONE();
+}
+
+static void c_decide_skips_owned(void){
+    char *p[] = {"/a.mp3"};
+    epl_list l = mklist(4, "Changed in Engine", p, 1);
+    epl_ident id = mkident("u", 4, 12, "diskOS owns this", "stale");
+    id.owned = 1;
+    long pids[] = {12};
+    epl_plan pl = {0};
+    CHECK(epl_decide("u", &l, 1, &id, 1, pids, 1, &pl) == 1 && pl.nops == 0,
+          "incoming sync ignores an owned mirror");
+    epl_plan_free(&pl);
+    CHECK(epl_decide("u", NULL, 0, &id, 1, pids, 1, &pl) == 1 && pl.nops == 0,
+          "incoming sync does not delete an owned mirror");
     epl_plan_free(&pl);
     CASE_DONE();
 }
@@ -732,6 +748,113 @@ static void c_prepare_dedups_paths(void){
     CASE_DONE();
 }
 
+static long long scalar_on(const char *path, const char *sql){
+    sqlite3 *d = NULL;
+    sqlite3_stmt *st = NULL;
+    CHECK(sqlite3_open_v2(path, &d, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK, "scalar open");
+    CHECK(sqlite3_prepare_v2(d, sql, -1, &st, NULL) == SQLITE_OK, "scalar prepare");
+    CHECK(sqlite3_step(st) == SQLITE_ROW, "scalar row");
+    long long value = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    CHECK(sqlite3_close(d) == SQLITE_OK, "scalar close");
+    return value;
+}
+
+static void owned_disc(const char *name, const char *members){
+    char sql[1800];
+    snprintf(sql, sizeof sql,
+        "%s%s"
+        "CREATE TABLE CUSTOM_PLAYLIST(ID INTEGER PRIMARY KEY AUTOINCREMENT,PLAYLIST_ID INTEGER,PATH TEXT);"
+        "INSERT INTO PLAYLIST_INFO(ID,NAME,ADD_TIME) VALUES(10,'%s',1);"
+        "INSERT INTO DISKOS_ENGINE_PLAYLIST_OWNED(PID,DELETED) VALUES(10,0);",
+        ED_DISC_DDL, EPL_DISC_DDL, name);
+    disc_sql(sql);
+    for(const char *p=members;*p;p++){
+        snprintf(sql, sizeof sql, "INSERT INTO CUSTOM_PLAYLIST(PLAYLIST_ID,PATH) VALUES(10,'%s');", song(*p));
+        disc_sql(sql);
+    }
+}
+
+static void c_owned_create_update_delete(void){
+    char mp[600], bp[700], sql[1400];
+    world("owned_cycle", 3, 0, 3, 1);
+    owned_disc("My; Set", "ba");
+    CHECK(epl_owned_sync(&g_cfg) == ED_OK, "first push");
+    engine_path(mp, sizeof mp, "m.db");
+    CHECK(scalar_on(mp, "SELECT COUNT(*) FROM Playlist WHERE title='My- Set' AND parentListId=0;") == 1,
+          "safe Engine root title created");
+    CHECK(scalar_on(mp, "SELECT COUNT(*) FROM PlaylistEntity;") == 2, "two Engine members");
+    CHECK(scalar_on(mp, "SELECT trackId FROM PlaylistEntity WHERE id=(SELECT MIN(id) FROM PlaylistEntity);") == 2,
+          "first member is b");
+    CHECK(scalar_on(g_disc, "SELECT ENGINE_LIST_ID FROM DISKOS_ENGINE_PLAYLISTS WHERE PID=10;") == 1,
+          "durable identity allocated");
+    CHECK(scalar_on(g_disc, "SELECT LENGTH(HASH) FROM DISKOS_ENGINE_PLAYLISTS WHERE PID=10;") == EPL_HASH_LEN,
+          "completed hash stored");
+    snprintf(bp, sizeof bp, "%s/Engine Library/Database2/diskOS/m.db.U1.bak", g_card);
+    CHECK(access(bp, F_OK) == 0, "one-time backup exists");
+    CHECK(epl_owned_sync(&g_cfg) == ED_UNCHANGED, "matching mirror is unchanged");
+
+    snprintf(sql, sizeof sql,
+        "UPDATE PLAYLIST_INFO SET NAME='Renamed' WHERE ID=10;"
+        "DELETE FROM CUSTOM_PLAYLIST WHERE PLAYLIST_ID=10;"
+        "INSERT INTO CUSTOM_PLAYLIST(PLAYLIST_ID,PATH) VALUES(10,'%s');", song('c'));
+    disc_sql(sql);
+    CHECK(epl_owned_sync(&g_cfg) == ED_OK, "rename and replace push");
+    CHECK(scalar_on(mp, "SELECT COUNT(*) FROM Playlist WHERE id=1 AND title='Renamed';") == 1,
+          "same Engine playlist renamed");
+    CHECK(scalar_on(mp, "SELECT COUNT(*) FROM PlaylistEntity WHERE listId=1 AND trackId=3;") == 1,
+          "membership replaced");
+    CHECK(scalar_on(mp, "SELECT COUNT(*) FROM PlaylistEntity WHERE listId=1;") == 1, "old members removed");
+
+    disc_sql("DELETE FROM CUSTOM_PLAYLIST WHERE PLAYLIST_ID=10;DELETE FROM PLAYLIST_INFO WHERE ID=10;"
+             "UPDATE DISKOS_ENGINE_PLAYLIST_OWNED SET DELETED=1 WHERE PID=10;");
+    CHECK(epl_owned_sync(&g_cfg) == ED_OK, "delete push");
+    CHECK(scalar_on(mp, "SELECT COUNT(*) FROM Playlist WHERE id=1;") == 0, "Engine playlist deleted");
+    CHECK(scalar_on(mp, "SELECT COUNT(*) FROM PlaylistEntity WHERE listId=1;") == 0, "Engine members deleted");
+    CHECK(scalar_on(g_disc, "SELECT COUNT(*) FROM DISKOS_ENGINE_PLAYLIST_OWNED WHERE PID=10;") == 0,
+          "outbox tombstone completed");
+    CHECK(scalar_on(g_disc, "SELECT COUNT(*) FROM DISKOS_ENGINE_PLAYLISTS WHERE PID=10;") == 0,
+          "identity completed");
+    CASE_DONE();
+}
+
+static void c_owned_unmatched_retries(void){
+    char mp[600], sql[1200];
+    world("owned_unmatched", 3, 0, 3, 1);
+    owned_disc("Partial", "a");
+    snprintf(sql, sizeof sql, "INSERT INTO CUSTOM_PLAYLIST(PLAYLIST_ID,PATH) VALUES(10,'%s/MUZYKA/z.mp3');", g_card);
+    disc_sql(sql);
+    CHECK(epl_owned_sync(&g_cfg) == ED_OK, "known subset pushed");
+    engine_path(mp, sizeof mp, "m.db");
+    CHECK(scalar_on(mp, "SELECT COUNT(*) FROM PlaylistEntity WHERE trackId=1;") == 1, "known track present");
+    CHECK(scalar_on(mp, "SELECT COUNT(*) FROM PlaylistEntity;") == 1, "unknown track omitted");
+    CHECK(scalar_on(g_disc, "SELECT LENGTH(HASH) FROM DISKOS_ENGINE_PLAYLISTS WHERE PID=10;") == 0,
+          "incomplete mirror remains pending");
+    CHECK(epl_owned_sync(&g_cfg) == ED_UNCHANGED, "pending item is rechecked without rewriting equal subset");
+    CHECK(scalar_on(g_disc, "SELECT LENGTH(HASH) FROM DISKOS_ENGINE_PLAYLISTS WHERE PID=10;") == 0,
+          "pending marker retained");
+    CASE_DONE();
+}
+
+static void c_owned_retry_id_is_reserved(void){
+    world("owned_reserved", 3, 0, 3, 1);
+    disc_sql(ED_DISC_DDL);
+    disc_sql(EPL_DISC_DDL);
+    disc_sql("CREATE TABLE CUSTOM_PLAYLIST(ID INTEGER PRIMARY KEY AUTOINCREMENT,PLAYLIST_ID INTEGER,PATH TEXT);"
+             "INSERT INTO PLAYLIST_INFO(ID,NAME,ADD_TIME) VALUES(10,'Pending',1),(11,'New',2);"
+             "INSERT INTO DISKOS_ENGINE_PLAYLIST_OWNED(PID,DELETED) VALUES(10,0),(11,0);"
+             "INSERT INTO DISKOS_ENGINE_PLAYLISTS(ENGINE_UUID,ENGINE_LIST_ID,PID,NAME,HASH) "
+             "VALUES('U1',5,10,'Pending','');");
+    CHECK(epl_owned_sync(&g_cfg) == ED_OK, "retry and new owner pushed");
+    CHECK(scalar_on(g_disc, "SELECT ENGINE_LIST_ID FROM DISKOS_ENGINE_PLAYLISTS WHERE PID=10;") == 5,
+          "pending id retained");
+    CHECK(scalar_on(g_disc, "SELECT ENGINE_LIST_ID FROM DISKOS_ENGINE_PLAYLISTS WHERE PID=11;") == 6,
+          "new id allocated above pending reservation");
+    char mp[600]; engine_path(mp, sizeof mp, "m.db");
+    CHECK(scalar_on(mp, "SELECT COUNT(*) FROM Playlist WHERE id IN(5,6);") == 2, "both Engine rows exist");
+    CASE_DONE();
+}
+
 int main(void){
     struct { const char *name; void (*fn)(void); } cases[] = {
         {"chain_in_order",           c_chain_in_order},
@@ -756,6 +879,7 @@ int main(void){
         {"decide_uuid_change", c_decide_uuid_change},
         {"decide_missing_pid", c_decide_missing_pid},
         {"decide_never_foreign_pid", c_decide_never_foreign_pid},
+        {"decide_skips_owned", c_decide_skips_owned},
         {"gate_cases", c_gate_cases},
         {"prepare_first_import", c_prepare_first_import},
         {"prepare_entity_order_follows_chain", c_prepare_entity_order_follows_chain},
@@ -774,6 +898,9 @@ int main(void){
         {"prepare_sibling_order_by_next", c_prepare_sibling_order_by_next},
         {"prepare_no_stamp_with_ops", c_prepare_no_stamp_with_ops},
         {"prepare_dedups_paths", c_prepare_dedups_paths},
+        {"owned_create_update_delete", c_owned_create_update_delete},
+        {"owned_unmatched_retries", c_owned_unmatched_retries},
+        {"owned_retry_id_is_reserved", c_owned_retry_id_is_reserved},
     };
     int pass = 0, total = sizeof cases / sizeof cases[0];
     for(int i = 0; i < total; i++){

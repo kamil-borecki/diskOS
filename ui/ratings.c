@@ -103,9 +103,22 @@ static void run_pass(void){
     };
     ed_stats st = {0};
     ed_result r = ed_sync(&cfg, &st);
-    /* Playlists share the pass's leases. Planning only reads Engine and song.db (epl_prepare); the UI thread
-     * applies the plan. Never while an earlier plan is still waiting or being applied. */
-    if(r != ED_NO_LIBRARY && r != ED_UNSUPPORTED && r != ED_BUSY && r != ED_ABORTED){
+    /* Playlists share the pass's leases. First flush diskOS-owned playlists to Engine; then plan the
+     * read-only Engine imports. Owned identities are excluded from that incoming plan. */
+    int can_plan_incoming = r != ED_NO_LIBRARY && r != ED_UNSUPPORTED && r != ED_BUSY && r != ED_ABORTED;
+    ed_result ow = ED_UNCHANGED;
+    if(r == ED_OK || r == ED_UNCHANGED){
+        ow = epl_owned_sync(&cfg);
+        fprintf(stderr, "ratings: owned playlists %s\n", result_name(ow));
+        if(ow == ED_UNSUPPORTED || ow == ED_NO_SPACE || ow == ED_BACKUP_FAILED || ow == ED_ERROR){
+            if(ow == ED_UNSUPPORTED) toast_post(TOAST_UNSUPPORTED);
+            else if(ow == ED_NO_SPACE) toast_post(TOAST_NO_SPACE);
+            else toast_post(TOAST_SYNC_FAILED);
+        }
+        if(ow == ED_BUSY || ow == ED_ABORTED) can_plan_incoming = 0;
+    } else fprintf(stderr, "engineplaylists: outbound skipped after ratings %s\n", result_name(r));
+    /* Preserve read-only Engine imports even when a ratings/outgoing backup cannot be made. */
+    if(can_plan_incoming){
         if(epl_ui_busy()){
             fprintf(stderr, "engineplaylists: planning skipped, an apply is still running\n");
         } else {
