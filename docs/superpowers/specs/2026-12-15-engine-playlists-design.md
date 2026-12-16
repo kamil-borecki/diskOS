@@ -1,6 +1,6 @@
 # Engine DJ playlists on the Disc
 
-Status: for approval · 2026-12-15 · kamil-borecki/diskOS (builds on the `star-ratings` branch)
+Status: approved 2026-12-16 (plan: `docs/superpowers/plans/2026-12-16-engine-playlists.md`) · 2026-12-15 · kamil-borecki/diskOS (builds on the `star-ratings` branch)
 
 ## Intent
 
