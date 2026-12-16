@@ -23,13 +23,18 @@ sqlite3_host.o: ../sqlite3.c ../sqlite3.h
 enginedb_test: ../enginedb.c ../enginedb.h enginedb_test.c sqlite3_host.o
 	$(CC) $(CFLAGS) -DED_TEST -I.. ../enginedb.c enginedb_test.c sqlite3_host.o -lpthread -ldl -lm -o $@
 
+engineplaylists_test: ../engineplaylists.c ../engineplaylists.h ../enginedb.c engineplaylists_test.c sqlite3_host.o
+	$(CC) $(CFLAGS) -DED_TEST -I.. ../engineplaylists.c ../enginedb.c engineplaylists_test.c sqlite3_host.o -lpthread -ldl -lm -o $@
+
 .PHONY: run clean
-run: config_test playstate_test enginedb_test
+run: config_test playstate_test enginedb_test engineplaylists_test
 	./config_test
 	@echo "--- playstate ---"
 	./playstate_test
 	@echo "--- enginedb ---"
 	./enginedb_test
+	@echo "--- engineplaylists ---"
+	./engineplaylists_test
 
 clean:
-	rm -f config_test playstate_test enginedb_test sqlite3_host.o
+	rm -f config_test playstate_test enginedb_test engineplaylists_test sqlite3_host.o
