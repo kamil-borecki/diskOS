@@ -12,6 +12,7 @@ touchcap
 touchdisc
 
 # Backups / scratch
+.build-cache/
 *.bak
 *.working.bak
 *.raw
