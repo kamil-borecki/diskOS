@@ -243,6 +243,14 @@ int  mdb_playlist_add_group(long pid, const char *col, const char *val);   /* bu
 int  mdb_playlist_has_song(long pid, const char *path);
 int  mdb_playlist_rename(long pid, const char *name);
 int  mdb_playlist_delete(long pid);
+int  mdb_playlist_is_engine(long pid);   /* 1 = imported Engine playlist, 0 = not, -1 = error */
+int  mdb_playlist_add_paths(long pid, const char *const *paths, int n);   /* add these paths in order, skipping held/unknown; count added, -1 on a failed write */
+long mdb_engine_playlist_create(const char *uuid, long long list_id, const char *name);   /* playlist + identity (HASH "") in one transaction; pid or 0 */
+int  mdb_engine_playlist_clear(long pid, const char *name);   /* remove members, rename if needed, HASH ""; 1 ok, 0 not Engine/failed */
+int  mdb_engine_playlist_rename(long pid, const char *name, const char *hash);   /* Engine playlists only; 1 ok */
+int  mdb_engine_playlist_finish(long pid, const char *name, const char *hash);   /* set final name + member hash; Engine playlists only; 1 ok */
+int  mdb_engine_playlist_delete(const char *uuid, long long list_id, long pid);   /* delete playlist + identity, or a stale identity; 1 ok */
+int  mdb_engine_playlists_stamp_set(const char *stamp);   /* store the plan stamp; 1 ok */
 long mdb_book_scope_set(const char *path);   /* point the reserved single-book playlist at path; returns its id (0 fail) */
 int  mdb_playlist_export(long pid, const char *name, char *outname, int cap);   /* write /tmp/sdcard/<name>.m3u; 1=ok */
 typedef struct {
