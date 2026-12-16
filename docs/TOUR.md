@@ -124,7 +124,7 @@ Sharing with Engine DJ works only through the Engine library on the Disc's own S
 - Only tracks the Engine hardware has already loaded from that card get stars in Engine. A rating you give a new track on the Disc reaches Engine after the hardware has loaded that track once and the card is back in the Disc.
 - Stars set on the Engine hardware show on the Disc after the card returns, including on the Rating row of the track that is playing. If a track's rating was changed on the Engine hardware since the last sync, the hardware's rating wins over any change made to that track on the Disc in the meantime, even a later one.
 - Before its first change to an Engine library, the Disc makes a one-time backup next to it (`Engine Library/Database2/diskOS/m.db.<uuid>.bak`). Each Engine library gets its own backup file (a library Engine has recreated is a new one), each about the size of `m.db`, which can be hundreds of megabytes. diskOS never removes these files; delete the ones you no longer need yourself.
-- If the backup cannot be made (not enough free space, or a write error), the Disc writes nothing to Engine and says so once per card session: "No space for the Engine backup" or "Couldn't sync ratings with Engine". While a Disc rating is waiting for that backup, nothing is synced in either direction: stars set on the hardware do not show on the Disc either until the backup succeeds.
+- If the backup cannot be made (not enough free space, or a write error), the Disc writes nothing to Engine and says so once per card session: "No space for the Engine backup" or "Couldn't sync ratings with Engine". While a Disc rating is waiting for that backup, no ratings are synced in either direction (Engine playlists are not affected, see below): stars set on the hardware do not show on the Disc either until the backup succeeds.
 - Other errors that stop a sync (for example a damaged Engine library) also show "Couldn't sync ratings with Engine - ratings kept on the Disc" once per card session. A sync that only has to wait, for example while the library is being rescanned, is tried again later without a message.
 - Only known Engine library versions are written to: schema 3.0.0 to 3.0.3 (Engine DJ 4.5 and 5.x). Only 3.0.3 has been checked on a real library; 3.0.0 to 3.0.2 are accepted from the schema published by the libdjinterop project. For an unknown version, syncing pauses with a one-time message and ratings stay on the Disc until diskOS adds support.
 - The Disc's clock stamps Engine's "last edited" time for the changes it makes, so a wrong clock on the Disc gives a wrong timestamp.
@@ -251,7 +251,7 @@ Library > Playlists lists saved playlists with song counts. Tap New Playlist and
 
 #### Engine DJ playlists
 
-When the card has an Engine library (`Engine Library/Database2/m.db`), its playlists appear in Library > Playlists after your own, in Engine's order, and follow Engine automatically. They are read-only on the Disc and Engine is only read:
+When the card has an Engine library (`Engine Library/Database2/m.db`), its playlists appear in Library > Playlists after your own, and follow Engine automatically. The first import follows Engine's order; a list added later in Engine appears after the earlier ones, and a list Engine recreates moves to the end. They are read-only on the Disc and Engine is only read:
 
 - Names: a playlist inside folders is named by its folder path, root first, joined with ` / ` (for example `Sets / Warmup`), because the Disc has no folders. An empty title reads `Untitled`. Names are cut to 159 bytes. A name that another Engine list also has gets ` (2)`, ` (3)` and so on; a name that one of your own or a stock playlist already has (any letter case) gets ` (Engine)` added, and your playlist is left alone.
 - Read-only: the playlist menu offers Export to SD only, holding a song shows "Engine playlists are read-only" and removes nothing, and the Add to Playlist picker does not list Engine playlists. Library > Playlists does list them.
@@ -264,7 +264,7 @@ Limits:
 - Folders are flattened into names; smart lists are not read.
 - A change made on the Disc to an Engine playlist (such as its songs or its name) is replaced the next time that list changes in Engine.
 - Playlists the Disc did not import from Engine, yours and the stock ones, are never changed.
-- Only known Engine library versions are read, as for ratings. If syncing is paused or fails, no playlist changes are made. The log lines start with `engineplaylists:`.
+- Only known Engine library versions are read, as for ratings. Playlists only read Engine and need no backup, so they keep updating while ratings wait for a backup or after a ratings error. No playlist changes are made when the card has no Engine library or an unsupported one, while the library is busy, or when Engine's playlist tables cannot be read. The log lines start with `engineplaylists:`.
 
 <table>
 <tr>
