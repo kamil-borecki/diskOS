@@ -25,6 +25,15 @@ Entries follow the Keep a Changelog format, with Added, Changed, and Fixed categ
   tracks the Engine library on the card matches. They are only read from Engine, refreshed when
   ratings sync, and hidden while beaming and for books; the key is shown only for tracks Engine
   has analysed.
+- Engine DJ playlists: the playlists of the Engine library on the card (`Engine Library/Database2/m.db`)
+  appear in Library > Playlists after your own, in Engine's order, and follow Engine when the card
+  returns, after a scan and when the Disc wakes ("Engine playlists updated"). Folders are flattened
+  into names (`Folder / Playlist`); a name that clashes gets ` (2)` or ` (Engine)`. They are
+  read-only on the Disc: the menu offers Export to SD only, holding a song shows a toast, and Add to
+  Playlist does not list them. Only tracks on this card that the Disc has scanned are included, entries
+  from another Engine library are skipped, smart lists are not read, a Disc-side edit is replaced at
+  the list's next Engine change, and Engine is only read. Nothing is applied while beaming or scanning.
+  See [A tour of diskOS](docs/TOUR.md#engine-dj-playlists).
 
 ### Changed
 

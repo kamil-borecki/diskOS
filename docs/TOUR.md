@@ -130,6 +130,8 @@ Sharing with Engine DJ works only through the Engine library on the Disc's own S
 - The Disc's clock stamps Engine's "last edited" time for the changes it makes, so a wrong clock on the Disc gives a wrong timestamp.
 - Verified on one card and library so far. Other cards or Engine versions may differ; the version check and the log are the safeguard. The log lines start with `enginedb:`. You can read them when `mq_ui` is started over SSH in Debug Mode as described in the [UI development workflow](DEV_WORKFLOW.md#4-hot-reload-the-important-part), which writes them to `/usr/data/diskos_boot.log`.
 
+Engine DJ's playlists on the card are also shown on the Disc, read-only: see [Engine DJ playlists](#engine-dj-playlists).
+
 For a local music track that the Engine library on the card matches, Now Playing also shows Engine's tempo and key at the start of the album line, for example `128.0 BPM · 8A · Album`: the BPM with one decimal from Engine's analysis, and the key in Camelot notation. diskOS only reads these values and never writes them back; they are refreshed whenever ratings sync. The key is left out when Engine has none, and for tracks Engine has not marked as analysed even if it holds a key for them (for example from the file's tags). Nothing is shown while beaming or for books, and the values are cleared when the card has no Engine library or an unsupported one. Themes that hide the album line show the tempo and key alone on it.
 
 ### Beam
@@ -246,6 +248,23 @@ Use Add to Favourites in the Now Playing context panel, or enable the Quick Sett
 ### Playlists
 
 Library > Playlists lists saved playlists with song counts. Tap New Playlist and type a name, or use Add to Playlist from a playing song or a displayed album, artist, or genre group; choose a playlist in the picker. Tap a playlist to see its ordered songs, Play and Shuffle buttons, and its menu. Tap a song to play it, hold a song to remove that entry, or use the menu to Edit Name, Export to SD as M3U, or Delete Playlist after confirmation; deleting a playlist leaves music files alone. Settings > Library > Import Playlists searches the card for .m3u and .m3u8 files and imports recognized library tracks, keeping a separately named copy when a same-name list differs. Failed creation, additions, removals and imports report an error; failed creation keeps the keyboard and entered name open so you can retry.
+
+#### Engine DJ playlists
+
+When the card has an Engine library (`Engine Library/Database2/m.db`), its playlists appear in Library > Playlists after your own, in Engine's order, and follow Engine automatically. They are read-only on the Disc and Engine is only read:
+
+- Names: a playlist inside folders is named by its folder path, root first, joined with ` / ` (for example `Sets / Warmup`), because the Disc has no folders. An empty title reads `Untitled`. Names are cut to 159 bytes. A name that another Engine list also has gets ` (2)`, ` (3)` and so on; a name that one of your own or a stock playlist already has (any letter case) gets ` (Engine)` added, and your playlist is left alone.
+- Read-only: the playlist menu offers Export to SD only, holding a song shows "Engine playlists are read-only" and removes nothing, and the Add to Playlist picker does not list Engine playlists. Library > Playlists does list them.
+- Updates: the Disc reads Engine after the card returns, after a scan, and when the Disc wakes, together with the ratings sync. New, changed, renamed and deleted Engine lists are applied in small steps while you keep using the Disc, and "Engine playlists updated" is shown once when something changed. A list that Engine has emptied, or whose tracks are all gone from this card, is deleted on the Disc. A list renamed or moved to another folder with the same tracks is only renamed.
+- No changes are made while beaming (playback not on the Disc), while a scan runs, or if the card changes midway; the next trigger plans again. A list whose screen is open is skipped until the next trigger.
+
+Limits:
+
+- Only tracks on this card that the Disc has scanned are included; entries from another Engine library are skipped.
+- Folders are flattened into names; smart lists are not read.
+- A change made on the Disc to an Engine playlist (such as its songs or its name) is replaced the next time that list changes in Engine.
+- Playlists the Disc did not import from Engine, yours and the stock ones, are never changed.
+- Only known Engine library versions are read, as for ratings. If syncing is paused or fails, no playlist changes are made. The log lines start with `engineplaylists:`.
 
 <table>
 <tr>
